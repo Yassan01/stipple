@@ -1,0 +1,1670 @@
+// Stipple UI. Pure presentation: every value comes from Rust, every action
+// goes back through a callback.
+
+export global Theme {
+    in-out property <color> bg: #0B0B0A;
+    in-out property <color> surface: #ffffff09;
+    in-out property <color> surface2: #ffffff12;
+    in-out property <color> line: #ffffff13;
+    in-out property <color> line2: #ffffff29;
+    in-out property <color> text: #EDEDEA;
+    in-out property <color> text2: #B5B5B0;
+    in-out property <color> muted: #83837E;
+    in-out property <color> key: #161615;
+    in-out property <color> popup: #171716;
+    in-out property <color> warn: #E5A73B;
+    in-out property <color> accent: #EDEDEA;
+    in-out property <color> accent-fg: #0B0B0A;
+    in-out property <string> sans: "Segoe UI Variable Text";
+    in-out property <string> display: "Segoe UI Variable Display";
+    in-out property <string> mono: "Cascadia Mono";
+}
+
+export struct NavDev { id: string, name: string, link: string, bat: int, charging: bool, online: bool }
+export struct HeroData { show: bool, label: string, value: float, min: float, max: float, step: float, log: bool, decimals: int, unit: string, note: string, interactive: bool, dots: int, marks: [float], scale: [string], modes: [string], mode: int, warn: bool, text: string }
+export struct LightDot { c: color, o: float }
+export struct EqBand { label: string, gain: float }
+export struct EqData { show: bool, bands: [EqBand], max: float, curve: string, fill: string, presets: [string], preset: int, note: string }
+export struct KbData { show: bool, w: float, h: float, legend: bool, legend-colors: [color], note: string }
+export struct KeyData { x: float, y: float, w: float, h: float, top: string, sub: string, bg: color, fg: color, sel: bool }
+export struct KeymapData { show: bool, layers: [string], layer: int, from: string, to: string, groups: [string], group: int, items: [string], item: int }
+export struct ProfileData { name: string, apps: string, summary: string, hotkey: string, active: bool }
+// kind: 0 toggle, 1 range, 2 segmented, 3 button, 4 text, 5 swatches, 6 chips, 7 select, 8 text field
+export struct RowData { id: string, kind: int, label: string, sub: string, on: bool, value: float, min: float, max: float, step: float, unit: string, decimals: int, opts: [string], sel: int, mono: bool, primary: bool, text: string, colors: [color], enabled: bool }
+export struct SectionData { title: string, rows: [RowData] }
+
+component Clickable inherits Rectangle {
+    in property <bool> enabled: true;
+    out property <bool> hover: ta.has-hover;
+    out property <bool> down: ta.pressed;
+    callback clicked();
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Icon inherits Path {
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: Theme.muted;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+}
+
+component Logo inherits Rectangle {
+    width: 15px;
+    height: 15px;
+    for o[i] in [1.0, 1.0, 0.25, 0.25, 1.0, 0.25, 0.25, 1.0, 1.0] : Rectangle {
+        x: Math.mod(i, 3) * 5.5px + 0.4px;
+        y: Math.floor(i / 3) * 5.5px + 0.4px;
+        width: 3.2px;
+        height: 3.2px;
+        border-radius: 1.6px;
+        background: Theme.text;
+        opacity: o;
+    }
+}
+
+component Toggle inherits Clickable {
+    in property <bool> on;
+    width: 52px;
+    height: 44px;
+    Rectangle {
+        x: parent.width - 38px;
+        y: (parent.height - 22px) / 2;
+        width: 38px;
+        height: 22px;
+        border-radius: 11px;
+        background: root.on ? Theme.accent : Theme.line2;
+        animate background { duration: 150ms; }
+        Rectangle {
+            x: root.on ? 19px : 3px;
+            y: 3px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: root.on ? Theme.accent-fg : Theme.text2;
+            animate x { duration: 150ms; easing: ease-out; }
+        }
+    }
+}
+
+component Seg inherits HorizontalLayout {
+    in property <[string]> opts;
+    in property <int> sel;
+    in property <bool> mono;
+    callback picked(int);
+    spacing: 2px;
+    alignment: end;
+    for o[i] in root.opts : c := Clickable {
+        height: 40px;
+        border-radius: 9px;
+        background: i == root.sel ? Theme.surface2 : transparent;
+        border-width: i == root.sel ? 1px : 0px;
+        border-color: Theme.line2;
+        clicked => { root.picked(i); }
+        HorizontalLayout {
+            padding-left: 13px;
+            padding-right: 13px;
+            Text {
+                text: o;
+                vertical-alignment: center;
+                font-size: 13px;
+                font-weight: 500;
+                font-family: root.mono ? Theme.mono : Theme.sans;
+                color: i == root.sel || c.hover ? Theme.text : Theme.muted;
+            }
+        }
+    }
+}
+
+component Btn inherits Clickable {
+    in property <string> text;
+    in property <bool> primary;
+    height: 40px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.primary ? Theme.accent : Theme.line2;
+    background: root.primary ? (root.hover ? Theme.accent.mix(Theme.bg, 0.86) : Theme.accent) : (root.hover ? Theme.surface2 : transparent);
+    HorizontalLayout {
+        padding-left: 15px;
+        padding-right: 15px;
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            font-size: 13px;
+            font-weight: 500;
+            color: root.primary ? Theme.accent-fg : Theme.text;
+        }
+    }
+}
+
+component DotSlider inherits Rectangle {
+    in property <float> value;
+    in property <float> min: 0;
+    in property <float> max: 1;
+    in property <float> step: 0;
+    in property <bool> log;
+    in property <int> dots: 32;
+    in property <length> dot: 3px;
+    in property <[float]> marks;
+    in property <color> fill: Theme.accent;
+    in property <bool> enabled: true;
+    out property <float> shown: ta.pressed ? root.drag : root.value;
+    callback changed(float);
+    property <float> drag;
+    property <float> lo: root.log ? Math.max(root.min, 1) : root.min;
+    property <float> frac: root.max <= root.lo ? 0 : Math.clamp(root.log ? Math.ln(Math.max(root.shown, root.lo) / root.lo) / Math.ln(root.max / root.lo) : (root.shown - root.lo) / (root.max - root.lo), 0, 1);
+    height: 26px;
+    for i in root.dots : Rectangle {
+        x: (root.width - root.dot) * i / Math.max(root.dots - 1, 1);
+        y: (root.height - root.dot) / 2;
+        width: root.dot;
+        height: root.dot;
+        border-radius: root.dot / 2;
+        background: i / Math.max(root.dots - 1, 1) <= root.frac + 0.0001 ? root.fill : Theme.line2;
+    }
+    for m in root.marks : Rectangle {
+        x: m * (root.width - root.dot) + root.dot / 2;
+        y: 0;
+        width: 1px;
+        height: 7px;
+        background: Theme.muted;
+    }
+    if root.enabled : Rectangle {
+        x: root.frac * (root.width - root.dot) + root.dot / 2 - 1px;
+        y: 5px;
+        width: 2px;
+        height: root.height - 10px;
+        border-radius: 1px;
+        background: Theme.text;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.drag = root.value;
+                root.from-x(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.from-x(self.mouse-x);
+            }
+        }
+    }
+    function from-x(px: length) {
+        let f = Math.clamp(px / root.width, 0, 1);
+        let v = root.log ? root.lo * Math.pow(root.max / root.lo, f) : root.lo + f * (root.max - root.lo);
+        let q = root.step > 0 ? Math.round(v / root.step) * root.step : v;
+        let c = Math.clamp(q, root.lo, root.max);
+        if (c != root.drag) {
+            root.drag = c;
+            root.changed(c);
+        }
+    }
+}
+
+component Swatches inherits HorizontalLayout {
+    in property <[color]> colors;
+    in property <int> sel;
+    callback picked(int);
+    alignment: end;
+    for c[i] in root.colors : Clickable {
+        width: 40px;
+        height: 44px;
+        clicked => { root.picked(i); }
+        Rectangle {
+            width: 27px;
+            height: 27px;
+            border-radius: 13.5px;
+            border-width: i == root.sel ? 1.5px : 0px;
+            border-color: Theme.text;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: c;
+                border-width: 1px;
+                border-color: Theme.line;
+            }
+        }
+    }
+}
+
+component Select inherits Clickable {
+    in property <[string]> opts;
+    in property <int> sel;
+    callback picked(int);
+    height: 40px;
+    min-width: 230px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: Theme.line2;
+    background: root.hover ? Theme.surface : transparent;
+    clicked => { popup.show(); }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text {
+            text: root.sel >= 0 && root.sel < root.opts.length ? root.opts[root.sel] : "";
+            vertical-alignment: center;
+            font-size: 13px;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 12px;
+                height: 12px;
+                commands: "M 6 9 L 12 15 L 18 9";
+            }
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.width;
+        height: Math.min(root.opts.length * 34px + 10px, 340px);
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.popup;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.line2;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000060;
+            Flickable {
+                mouse-drag-pan-enabled: false;
+                content-height: list.preferred-height;
+                list := VerticalLayout {
+                    padding: 5px;
+                    for o[i] in root.opts : c := Clickable {
+                        height: 34px;
+                        border-radius: 7px;
+                        background: c.hover ? Theme.surface2 : transparent;
+                        clicked => {
+                            root.picked(i);
+                            popup.close();
+                        }
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            Text {
+                                text: o;
+                                vertical-alignment: center;
+                                font-size: 13px;
+                                color: i == root.sel ? Theme.text : Theme.text2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Field inherits Rectangle {
+    in-out property <string> text <=> ti.text;
+    in property <string> placeholder;
+    callback edited(string);
+    height: 40px;
+    min-width: 300px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.text2 : Theme.line2;
+    if ti.text == "" : Text {
+        x: 12px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.placeholder;
+        font-size: 12.5px;
+        font-family: Theme.mono;
+        color: Theme.muted;
+    }
+    ti := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        vertical-alignment: center;
+        single-line: true;
+        font-size: 12.5px;
+        font-family: Theme.mono;
+        color: Theme.text;
+        selection-background-color: Theme.line2;
+        selection-foreground-color: Theme.text;
+        edited => { root.edited(self.text); }
+    }
+}
+
+component Grid inherits Rectangle {
+    in property <[string]> items;
+    in property <int> sel: -1;
+    in property <length> cw: 76px;
+    callback picked(int);
+    property <length> ch: 40px;
+    property <int> cols: Math.max(1, Math.floor(root.width / root.cw));
+    height: Math.ceil(root.items.length / root.cols) * root.ch;
+    for it[i] in root.items : c := Clickable {
+        x: Math.mod(i, root.cols) * root.cw;
+        y: Math.floor(i / root.cols) * root.ch;
+        width: root.cw - 4px;
+        height: root.ch - 4px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: i == root.sel ? Theme.text : Theme.line2;
+        background: c.hover ? Theme.surface2 : transparent;
+        clicked => { root.picked(i); }
+        Text {
+            width: 100%;
+            height: 100%;
+            text: it;
+            font-size: 12px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component SettingRow inherits VerticalLayout {
+    in property <RowData> item;
+    callback toggle();
+    callback range(float);
+    callback seg(int);
+    callback button();
+    callback chip(int);
+    callback swatch(int);
+    callback select(int);
+    callback edit(string);
+    Rectangle {
+        height: 1px;
+        background: Theme.line;
+    }
+    HorizontalLayout {
+        padding-top: 14px;
+        padding-bottom: 14px;
+        spacing: 32px;
+        min-height: 72px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            horizontal-stretch: 1;
+            min-width: 160px;
+            Text {
+                text: root.item.label;
+                font-size: 14px;
+                font-weight: 500;
+                color: root.item.enabled ? Theme.text : Theme.muted;
+                wrap: word-wrap;
+            }
+            if root.item.sub != "" : Text {
+                text: root.item.sub;
+                font-size: 12.5px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+        if root.item.kind == 0 : VerticalLayout {
+            alignment: center;
+            Toggle {
+                on: root.item.on;
+                enabled: root.item.enabled;
+                clicked => { root.toggle(); }
+            }
+        }
+        if root.item.kind == 1 : HorizontalLayout {
+            spacing: 18px;
+            width: 340px;
+            s := DotSlider {
+                value: root.item.value;
+                min: root.item.min;
+                max: root.item.max;
+                step: root.item.step;
+                enabled: root.item.enabled;
+                changed(v) => { root.range(v); }
+            }
+            Text {
+                min-width: 64px;
+                horizontal-stretch: 0;
+                text: s.shown.to-fixed(root.item.decimals) + root.item.unit;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                font-family: Theme.mono;
+                font-size: 12.5px;
+            }
+        }
+        if root.item.kind == 2 : VerticalLayout {
+            alignment: center;
+            Seg {
+                opts: root.item.opts;
+                sel: root.item.sel;
+                mono: root.item.mono;
+                picked(i) => { root.seg(i); }
+            }
+        }
+        if root.item.kind == 3 : VerticalLayout {
+            alignment: center;
+            Btn {
+                text: root.item.text;
+                primary: root.item.primary;
+                enabled: root.item.enabled;
+                clicked => { root.button(); }
+            }
+        }
+        if root.item.kind == 4 : Text {
+            text: root.item.text;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            font-family: Theme.mono;
+            font-size: 12px;
+            color: Theme.text2;
+        }
+        if root.item.kind == 5 : Swatches {
+            colors: root.item.colors;
+            sel: root.item.sel;
+            picked(i) => { root.swatch(i); }
+        }
+        if root.item.kind == 6 : HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+            for o[i] in root.item.opts : VerticalLayout {
+                alignment: center;
+                Btn {
+                    text: o;
+                    clicked => { root.chip(i); }
+                }
+            }
+        }
+        if root.item.kind == 7 : VerticalLayout {
+            alignment: center;
+            Select {
+                opts: root.item.opts;
+                sel: root.item.sel;
+                picked(i) => { root.select(i); }
+            }
+        }
+        if root.item.kind == 8 : VerticalLayout {
+            alignment: center;
+            Field {
+                text: root.item.text;
+                placeholder: root.item.unit;
+                edited(t) => { root.edit(t); }
+            }
+        }
+    }
+}
+
+component EqHandle inherits Rectangle {
+    in property <float> gain;
+    in property <float> gmax: 12;
+    callback set(float);
+    property <float> drag;
+    property <float> g: ta.pressed ? root.drag : root.gain;
+    property <length> cy: 100px - root.g * (70px / root.gmax);
+    Text {
+        x: (parent.width - self.width) / 2;
+        y: root.cy - 30px;
+        text: (root.g > 0 ? "+" : "") + root.g;
+        font-family: Theme.mono;
+        font-size: 11.5px;
+        color: Theme.text2;
+    }
+    Rectangle {
+        x: (parent.width - 12px) / 2;
+        y: root.cy - 6px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        border-width: 1.5px;
+        border-color: Theme.text;
+        background: Theme.bg;
+    }
+    ta := TouchArea {
+        mouse-cursor: ns-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.drag = root.gain;
+                root.upd(self.mouse-y);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.upd(self.mouse-y);
+            }
+        }
+    }
+    function upd(y: length) {
+        let v = Math.clamp(Math.round((100px - y) / (70px / root.gmax)), -root.gmax, root.gmax);
+        if (v != root.drag) {
+            root.drag = v;
+            root.set(v);
+        }
+    }
+}
+
+component NavItem inherits Clickable {
+    in property <bool> current;
+    min-height: 44px;
+    border-radius: 9px;
+    background: root.current ? Theme.surface2 : (root.hover ? Theme.surface : transparent);
+}
+
+export component MainWindow inherits Window {
+    title: "Stipple";
+    icon: root.win-icon;
+    preferred-width: 1180px;
+    preferred-height: 820px;
+    min-width: 820px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.sans;
+    default-font-size: 13px;
+
+    in property <image> win-icon;
+    in property <image> dot-tile;
+    in property <float> dot-opacity: 0.075;
+    in property <[NavDev]> devices;
+    in property <string> view;
+    in property <bool> settings-badge;
+    in property <bool> show-ghub;
+    in property <string> profile-name;
+    in property <string> crumb-a;
+    in property <string> crumb-b;
+    in property <bool> is-device;
+    in property <string> dev-name;
+    in property <[string]> dev-meta;
+    in property <int> dev-bat: -1;
+    in property <bool> dev-charging;
+    in property <string> dev-status;
+    in property <[string]> tabs;
+    in property <int> tab;
+    in property <bool> is-page;
+    in property <string> page-title;
+    in property <string> page-sub;
+    in property <[string]> page-actions;
+    in property <HeroData> hero;
+    in property <[string]> stages;
+    in property <int> stage;
+    in property <string> stage-note;
+    in property <[LightDot]> light-dots;
+    in property <EqData> eq;
+    in property <KbData> kb;
+    in property <[KeyData]> keys;
+    in property <KeymapData> km;
+    in property <[ProfileData]> profiles;
+    in property <int> editing: -1;
+    in property <string> edit-name;
+    in property <string> edit-apps;
+    in property <[SectionData]> sections;
+    in property <string> toast;
+    in-out property <length> scroll-y <=> flick.content-y;
+
+    callback nav(string);
+    callback pick-tab(int);
+    callback hero-set(float);
+    callback hero-mode(int);
+    callback stage-pick(int);
+    callback key-pick(int);
+    callback eq-set(int, float);
+    callback eq-preset(int);
+    callback km-layer(int);
+    callback km-group(int);
+    callback km-assign(int);
+    callback row-toggle(string);
+    callback row-range(string, float);
+    callback row-seg(string, int);
+    callback row-button(string);
+    callback row-chip(string, int);
+    callback row-swatch(string, int);
+    callback row-select(string, int);
+    callback row-edit(string, string);
+    callback profile-activate(int);
+    callback profile-edit(int);
+    callback profile-field(string, string);
+    callback profile-delete();
+    callback page-action(int);
+    callback dismiss-ghub();
+
+    // the dot matrix, faded out away from the top-left corner
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.dot-tile;
+        horizontal-tiling: repeat;
+        vertical-tiling: repeat;
+        colorize: Theme.text;
+        opacity: root.dot-opacity;
+    }
+    Rectangle {
+        property <length> r: Math.max(root.width, root.height) * 2.6;
+        x: -self.r / 2;
+        y: -self.r / 2;
+        width: self.r;
+        height: self.r;
+        background: @radial-gradient(circle, transparent 0%, transparent 30%, Theme.bg 88%);
+    }
+
+    HorizontalLayout {
+        // ---------- sidebar ----------
+        Rectangle {
+            width: 252px;
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.line;
+            }
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 13px;
+                padding-top: 10px;
+                padding-bottom: 14px;
+                spacing: 2px;
+                HorizontalLayout {
+                    height: 42px;
+                    padding-left: 10px;
+                    spacing: 10px;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Logo { }
+                    }
+                    Text {
+                        text: "stipple";
+                        vertical-alignment: center;
+                        font-size: 15px;
+                        font-weight: 600;
+                        letter-spacing: -0.3px;
+                    }
+                }
+                Rectangle { height: 20px; }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    height: 28px;
+                    Text {
+                        text: "Devices";
+                        font-size: 12px;
+                        color: Theme.muted;
+                    }
+                }
+                for d in root.devices : NavItem {
+                    current: root.view == d.id;
+                    min-height: 52px;
+                    clicked => { root.nav(d.id); }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: d.name;
+                                font-size: 13.5px;
+                                font-weight: 500;
+                                color: root.view == d.id ? Theme.text : Theme.text2;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: d.online ? d.link : d.link + " · offline";
+                                font-size: 12px;
+                                color: Theme.muted;
+                            }
+                        }
+                        if d.bat >= 0 : HorizontalLayout {
+                            spacing: 7px;
+                            alignment: end;
+                            Text {
+                                text: d.bat + "%";
+                                vertical-alignment: center;
+                                font-family: Theme.mono;
+                                font-size: 11.5px;
+                                color: Theme.text2;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 17px;
+                                    height: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.line2;
+                                    border-radius: 2.5px;
+                                    Rectangle {
+                                        x: 2px;
+                                        y: 2px;
+                                        height: 4px;
+                                        width: 13px * Math.clamp(d.bat, 0, 100) / 100;
+                                        border-radius: 1px;
+                                        background: d.charging ? Theme.accent : Theme.text2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.devices.length == 0 : HorizontalLayout {
+                    padding-left: 10px;
+                    height: 40px;
+                    Text {
+                        text: "Looking for devices…";
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+                NavItem {
+                    current: root.view == "other";
+                    clicked => { root.nav("other"); }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        spacing: 10px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                width: 14px;
+                                height: 14px;
+                                commands: "M 12 5 L 12 19 M 5 12 L 19 12";
+                            }
+                        }
+                        Text {
+                            text: "Other devices";
+                            vertical-alignment: center;
+                            font-size: 13.5px;
+                            color: Theme.muted;
+                        }
+                    }
+                }
+                Rectangle { height: 20px; }
+                for p[i] in [
+                    { id: "profiles", label: "Profiles", icon: "M 12 4 L 20 8.5 L 12 13 L 4 8.5 Z M 4 13 L 12 17.5 L 20 13" },
+                    { id: "windows", label: "Windows", icon: "M 5.5 4 L 9.5 4 Q 11 4 11 5.5 L 11 9.5 Q 11 11 9.5 11 L 5.5 11 Q 4 11 4 9.5 L 4 5.5 Q 4 4 5.5 4 Z M 14.5 4 L 18.5 4 Q 20 4 20 5.5 L 20 9.5 Q 20 11 18.5 11 L 14.5 11 Q 13 11 13 9.5 L 13 5.5 Q 13 4 14.5 4 Z M 5.5 13 L 9.5 13 Q 11 13 11 14.5 L 11 18.5 Q 11 20 9.5 20 L 5.5 20 Q 4 20 4 18.5 L 4 14.5 Q 4 13 5.5 13 Z M 14.5 13 L 18.5 13 Q 20 13 20 14.5 L 20 18.5 Q 20 20 18.5 20 L 14.5 20 Q 13 20 13 18.5 L 13 14.5 Q 13 13 14.5 13 Z" },
+                    { id: "settings", label: "Settings", icon: "M 4 7 L 13 7 M 17 7 L 20 7 M 4 12 L 7 12 M 11 12 L 20 12 M 4 17 L 15 17 M 19 17 L 20 17 M 17 7 A 2 2 0 1 1 13 7 A 2 2 0 1 1 17 7 M 11 12 A 2 2 0 1 1 7 12 A 2 2 0 1 1 11 12 M 19 17 A 2 2 0 1 1 15 17 A 2 2 0 1 1 19 17" },
+                ] : NavItem {
+                    current: root.view == p.id;
+                    clicked => { root.nav(p.id); }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 11px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon { commands: p.icon; }
+                        }
+                        Text {
+                            text: p.label;
+                            vertical-alignment: center;
+                            font-size: 13.5px;
+                            font-weight: 500;
+                            color: root.view == p.id ? Theme.text : Theme.text2;
+                            horizontal-stretch: 1;
+                        }
+                        if p.id == "settings" && root.settings-badge : VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                if root.show-ghub : Rectangle {
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: 10px;
+                    VerticalLayout {
+                        padding: 12px;
+                        padding-bottom: 2px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: Theme.warn;
+                                }
+                            }
+                            Text {
+                                text: "G HUB is running";
+                                font-size: 12.5px;
+                                font-weight: 500;
+                            }
+                        }
+                        Text {
+                            text: "It talks to the same devices. Quit it while Stipple is in charge.";
+                            font-size: 12.5px;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            dg := Clickable {
+                                height: 34px;
+                                clicked => { root.dismiss-ghub(); }
+                                Text {
+                                    text: "Dismiss";
+                                    font-size: 12.5px;
+                                    font-weight: 500;
+                                    color: dg.hover ? Theme.text : Theme.text2;
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 10px; }
+                NavItem {
+                    min-height: 52px;
+                    clicked => { root.nav("profiles"); }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "Profile";
+                                font-size: 12px;
+                                color: Theme.muted;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: Theme.accent;
+                                    }
+                                }
+                                Text {
+                                    text: root.profile-name;
+                                    font-size: 13.5px;
+                                    font-weight: 500;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                width: 14px;
+                                height: 14px;
+                                commands: "M 8 9 L 12 5 L 16 9 M 8 15 L 12 19 L 16 15";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- main ----------
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 52px;
+                padding-left: 44px;
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: root.crumb-a;
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                }
+                Text {
+                    text: "/";
+                    vertical-alignment: center;
+                    color: Theme.line2;
+                }
+                Text {
+                    text: root.crumb-b;
+                    vertical-alignment: center;
+                    color: Theme.text2;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                flick := Flickable {
+                    mouse-drag-pan-enabled: false;
+                    content-height: body.preferred-height;
+                    body := HorizontalLayout {
+                        padding-left: 44px;
+                        padding-right: 44px;
+                        VerticalLayout {
+                            max-width: 1000px;
+                            horizontal-stretch: 1;
+                            padding-top: 28px;
+                            padding-bottom: 72px;
+
+                            // device header
+                            if root.is-device : VerticalLayout {
+                                HorizontalLayout {
+                                    padding-bottom: 28px;
+                                    spacing: 20px;
+                                    VerticalLayout {
+                                        spacing: 12px;
+                                        alignment: end;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: root.dev-name;
+                                            font-family: Theme.display;
+                                            font-size: 38px;
+                                            font-weight: 500;
+                                            letter-spacing: -1.4px;
+                                            overflow: elide;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 16px;
+                                            alignment: start;
+                                            for m in root.dev-meta : Text {
+                                                text: m;
+                                                font-family: Theme.mono;
+                                                font-size: 11.5px;
+                                                color: Theme.muted;
+                                            }
+                                        }
+                                    }
+                                    if root.dev-bat >= 0 : VerticalLayout {
+                                        alignment: end;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            alignment: end;
+                                            spacing: 2px;
+                                            Text {
+                                                text: root.dev-bat;
+                                                font-family: Theme.display;
+                                                font-size: 38px;
+                                                font-weight: 300;
+                                                letter-spacing: -1.6px;
+                                            }
+                                            VerticalLayout {
+                                                alignment: end;
+                                                padding-bottom: 6px;
+                                                Text {
+                                                    text: "%";
+                                                    font-size: 16px;
+                                                    color: Theme.muted;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.dev-charging ? "Charging" : "Battery";
+                                            horizontal-alignment: right;
+                                            font-size: 12px;
+                                            color: Theme.muted;
+                                        }
+                                    }
+                                }
+                                if root.dev-status != "" : Text {
+                                    text: root.dev-status;
+                                    font-size: 13px;
+                                    color: Theme.warn;
+                                    wrap: word-wrap;
+                                }
+                                if root.dev-status != "" : Rectangle { height: 16px; }
+                                Rectangle {
+                                    height: 45px;
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.line;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 28px;
+                                        alignment: start;
+                                        for t[i] in root.tabs : tc := Clickable {
+                                            clicked => { root.pick-tab(i); }
+                                            Text {
+                                                text: t;
+                                                font-size: 14px;
+                                                font-weight: 500;
+                                                vertical-alignment: center;
+                                                color: i == root.tab || tc.hover ? Theme.text : Theme.muted;
+                                            }
+                                            Rectangle {
+                                                y: parent.height - 1.5px;
+                                                height: 1.5px;
+                                                background: i == root.tab ? Theme.text : transparent;
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 44px; }
+                            }
+
+                            // page header
+                            if root.is-page : HorizontalLayout {
+                                padding-bottom: 44px;
+                                spacing: 20px;
+                                VerticalLayout {
+                                    spacing: 14px;
+                                    horizontal-stretch: 1;
+                                    max-width: 600px;
+                                    Text {
+                                        text: root.page-title;
+                                        font-family: Theme.display;
+                                        font-size: 38px;
+                                        font-weight: 500;
+                                        letter-spacing: -1.4px;
+                                    }
+                                    Text {
+                                        text: root.page-sub;
+                                        font-size: 14px;
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 0.01; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: end;
+                                    for a[i] in root.page-actions : VerticalLayout {
+                                        alignment: end;
+                                        Btn {
+                                            text: a;
+                                            primary: i == root.page-actions.length - 1;
+                                            clicked => { root.page-action(i); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // hero: one big number per tab
+                            if root.hero.show : VerticalLayout {
+                                spacing: 22px;
+                                padding-bottom: 44px;
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: root.hero.label;
+                                            font-size: 13px;
+                                            color: Theme.muted;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Text {
+                                                text: root.hero.text != "" ? root.hero.text : hs.shown.to-fixed(root.hero.decimals);
+                                                font-family: Theme.display;
+                                                font-size: 120px;
+                                                font-weight: 300;
+                                                letter-spacing: -6px;
+                                                line-height-factor: 0.86;
+                                            }
+                                            VerticalLayout {
+                                                alignment: end;
+                                                padding-bottom: 18px;
+                                                Text {
+                                                    text: root.hero.unit;
+                                                    font-size: 18px;
+                                                    color: Theme.muted;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: end;
+                                        padding-bottom: 14px;
+                                        spacing: 10px;
+                                        if root.hero.modes.length > 0 : Seg {
+                                            opts: root.hero.modes;
+                                            sel: root.hero.mode;
+                                            picked(i) => { root.hero-mode(i); }
+                                        }
+                                        if root.hero.note != "" : Text {
+                                            text: root.hero.note;
+                                            horizontal-alignment: right;
+                                            font-family: Theme.mono;
+                                            font-size: 11.5px;
+                                            color: Theme.muted;
+                                        }
+                                    }
+                                }
+                                hs := DotSlider {
+                                    height: 34px;
+                                    value: root.hero.value;
+                                    min: root.hero.min;
+                                    max: root.hero.max;
+                                    step: root.hero.step;
+                                    log: root.hero.log;
+                                    dots: root.hero.dots;
+                                    dot: 4px;
+                                    marks: root.hero.marks;
+                                    enabled: root.hero.interactive;
+                                    fill: root.hero.warn ? Theme.warn : (root.hero.interactive ? Theme.accent : Theme.text);
+                                    changed(v) => { root.hero-set(v); }
+                                }
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    for s in root.hero.scale : Text {
+                                        text: s;
+                                        font-family: Theme.mono;
+                                        font-size: 11px;
+                                        color: Theme.muted;
+                                    }
+                                }
+                                if root.stages.length > 0 : HorizontalLayout {
+                                    padding-top: 10px;
+                                    spacing: 8px;
+                                    alignment: start;
+                                    for s[i] in root.stages : sc := Clickable {
+                                        min-width: 76px;
+                                        height: 44px;
+                                        border-radius: 10px;
+                                        border-width: 1px;
+                                        border-color: i == root.stage ? Theme.accent : Theme.line2;
+                                        background: i == root.stage ? Theme.accent : (sc.hover ? Theme.surface : transparent);
+                                        clicked => { root.stage-pick(i); }
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            Text {
+                                                text: s;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: center;
+                                                font-family: Theme.mono;
+                                                font-size: 13px;
+                                                color: i == root.stage ? Theme.accent-fg : Theme.text2;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.stage-note;
+                                        vertical-alignment: center;
+                                        font-size: 12.5px;
+                                        color: Theme.muted;
+                                    }
+                                }
+                            }
+
+                            // lighting preview
+                            if root.light-dots.length > 0 : HorizontalLayout {
+                                height: 72px;
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                alignment: space-between;
+                                for d in root.light-dots : VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: d.c;
+                                        opacity: d.o;
+                                        drop-shadow-blur: 14px;
+                                        drop-shadow-color: d.c;
+                                    }
+                                }
+                            }
+                            if root.light-dots.length > 0 : Rectangle { height: 28px; }
+
+                            // equalizer
+                            if root.eq.show : VerticalLayout {
+                                spacing: 14px;
+                                padding-bottom: 44px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: root.eq.note;
+                                        vertical-alignment: center;
+                                        font-size: 13px;
+                                        color: Theme.muted;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Seg {
+                                        opts: root.eq.presets;
+                                        sel: root.eq.preset;
+                                        picked(i) => { root.eq-preset(i); }
+                                    }
+                                }
+                                area := Rectangle {
+                                    height: 200px;
+                                    Rectangle {
+                                        y: 30px;
+                                        height: 1px;
+                                        background: Theme.line;
+                                    }
+                                    for i in 100 : Rectangle {
+                                        x: i * area.width / 100;
+                                        y: 100px;
+                                        width: 2px;
+                                        height: 1px;
+                                        background: Theme.line2;
+                                    }
+                                    Rectangle {
+                                        y: 170px;
+                                        height: 1px;
+                                        background: Theme.line;
+                                    }
+                                    Path {
+                                        width: 100%;
+                                        height: 100%;
+                                        viewbox-width: 1000;
+                                        viewbox-height: 200;
+                                        commands: root.eq.fill;
+                                        fill: Theme.text.with-alpha(0.06);
+                                    }
+                                    Path {
+                                        width: 100%;
+                                        height: 100%;
+                                        viewbox-width: 1000;
+                                        viewbox-height: 200;
+                                        commands: root.eq.curve;
+                                        stroke: Theme.text;
+                                        stroke-width: 1.5px;
+                                        fill: transparent;
+                                    }
+                                    for b[i] in root.eq.bands : EqHandle {
+                                        x: area.width * i / root.eq.bands.length;
+                                        width: area.width / root.eq.bands.length;
+                                        height: area.height;
+                                        gain: b.gain;
+                                        gmax: root.eq.max;
+                                        set(v) => { root.eq-set(i, v); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    for b in root.eq.bands : Text {
+                                        text: b.label;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: center;
+                                        font-family: Theme.mono;
+                                        font-size: 11px;
+                                        color: Theme.muted;
+                                    }
+                                }
+                            }
+
+                            // keymap controls
+                            if root.km.show : VerticalLayout {
+                                spacing: 28px;
+                                padding-bottom: 32px;
+                                HorizontalLayout {
+                                    Text {
+                                        text: "Layer";
+                                        vertical-alignment: center;
+                                        font-size: 13px;
+                                        color: Theme.muted;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Seg {
+                                        opts: root.km.layers;
+                                        sel: root.km.layer;
+                                        picked(i) => { root.km-layer(i); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 18px;
+                                    alignment: start;
+                                    Rectangle {
+                                        min-width: 64px;
+                                        height: 64px;
+                                        border-radius: 12px;
+                                        border-width: 1px;
+                                        border-color: Theme.line2;
+                                        HorizontalLayout {
+                                            padding-left: 16px;
+                                            padding-right: 16px;
+                                            Text {
+                                                text: root.km.from;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: center;
+                                                font-size: 17px;
+                                                font-weight: 500;
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Icon {
+                                            width: 20px;
+                                            height: 20px;
+                                            commands: "M 5 12 L 19 12 M 13 6 L 19 12 L 13 18";
+                                        }
+                                    }
+                                    Rectangle {
+                                        min-width: 64px;
+                                        height: 64px;
+                                        border-radius: 12px;
+                                        border-width: 1px;
+                                        border-color: Theme.text;
+                                        HorizontalLayout {
+                                            padding-left: 16px;
+                                            padding-right: 16px;
+                                            Text {
+                                                text: root.km.to;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: center;
+                                                font-size: 17px;
+                                                font-weight: 500;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Pick a key on the board, then what it should do.";
+                                        vertical-alignment: center;
+                                        font-size: 13px;
+                                        color: Theme.muted;
+                                    }
+                                }
+                            }
+
+                            // keyboard
+                            if root.kb.show : VerticalLayout {
+                                spacing: 18px;
+                                padding-bottom: 32px;
+                                board := Rectangle {
+                                    property <length> u: Math.min(42px, self.width / Math.max(root.kb.w, 1));
+                                    height: root.kb.h * self.u;
+                                    for k[i] in root.keys : kc := Clickable {
+                                        x: k.x * board.u;
+                                        y: k.y * board.u;
+                                        width: k.w * board.u - 4px;
+                                        height: k.h * board.u - 4px;
+                                        border-radius: 6px;
+                                        background: kc.hover ? k.bg.mix(Theme.text, 0.9) : k.bg;
+                                        border-width: k.sel ? 1.5px : 1px;
+                                        border-color: k.sel ? Theme.text : Theme.line;
+                                        clicked => { root.key-pick(i); }
+                                        Text {
+                                            x: 5px;
+                                            y: 4px;
+                                            width: parent.width - 8px;
+                                            text: k.top;
+                                            font-size: 9px;
+                                            font-weight: 500;
+                                            color: k.fg;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            x: 4px;
+                                            y: parent.height - 14px;
+                                            width: parent.width - 8px;
+                                            horizontal-alignment: right;
+                                            text: k.sub;
+                                            font-family: Theme.mono;
+                                            font-size: 9px;
+                                            color: k.fg;
+                                            opacity: 0.85;
+                                        }
+                                    }
+                                }
+                                if root.kb.legend : HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    Text {
+                                        text: "3.9 mm";
+                                        font-family: Theme.mono;
+                                        font-size: 11px;
+                                        color: Theme.muted;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 3px;
+                                        for c in root.kb.legend-colors : VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 14px;
+                                                height: 8px;
+                                                border-radius: 2px;
+                                                background: c;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "0.1 mm";
+                                        font-family: Theme.mono;
+                                        font-size: 11px;
+                                        color: Theme.muted;
+                                    }
+                                }
+                                if root.kb.note != "" : Text {
+                                    text: root.kb.note;
+                                    font-size: 12.5px;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // key picker
+                            if root.km.show : VerticalLayout {
+                                spacing: 16px;
+                                padding-bottom: 44px;
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Seg {
+                                        alignment: start;
+                                        opts: root.km.groups;
+                                        sel: root.km.group;
+                                        picked(i) => { root.km-group(i); }
+                                    }
+                                }
+                                Grid {
+                                    items: root.km.items;
+                                    sel: root.km.item;
+                                    picked(i) => { root.km-assign(i); }
+                                }
+                            }
+
+                            // profiles
+                            for p[i] in root.profiles : VerticalLayout {
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.line;
+                                }
+                                HorizontalLayout {
+                                    padding-top: 22px;
+                                    padding-bottom: 22px;
+                                    spacing: 28px;
+                                    VerticalLayout {
+                                        spacing: 8px;
+                                        horizontal-stretch: 1;
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            alignment: start;
+                                            Text {
+                                                text: p.name;
+                                                font-size: 17px;
+                                                font-weight: 500;
+                                                letter-spacing: -0.25px;
+                                            }
+                                            if p.active : HorizontalLayout {
+                                                spacing: 6px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        width: 6px;
+                                                        height: 6px;
+                                                        border-radius: 3px;
+                                                        background: Theme.accent;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "Active";
+                                                    vertical-alignment: center;
+                                                    font-size: 12px;
+                                                    color: Theme.text2;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: p.apps;
+                                            font-family: Theme.mono;
+                                            font-size: 11.5px;
+                                            color: Theme.muted;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: p.summary;
+                                            font-size: 13px;
+                                            color: Theme.text2;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if p.hotkey != "" : VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            border-width: 1px;
+                                            border-color: Theme.line;
+                                            border-radius: 6px;
+                                            HorizontalLayout {
+                                                padding: 5px;
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: p.hotkey;
+                                                    font-family: Theme.mono;
+                                                    font-size: 11.5px;
+                                                    color: Theme.muted;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: end;
+                                        min-width: 190px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Btn {
+                                                text: root.editing == i ? "Done" : "Edit";
+                                                clicked => { root.profile-edit(i); }
+                                            }
+                                        }
+                                        if !p.active : VerticalLayout {
+                                            alignment: center;
+                                            Btn {
+                                                text: "Activate";
+                                                clicked => { root.profile-activate(i); }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.editing == i : VerticalLayout {
+                                    spacing: 12px;
+                                    padding-bottom: 24px;
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        Text {
+                                            width: 120px;
+                                            text: "Name";
+                                            vertical-alignment: center;
+                                            color: Theme.muted;
+                                        }
+                                        Field {
+                                            horizontal-stretch: 1;
+                                            text: root.edit-name;
+                                            edited(t) => { root.profile-field("name", t); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        Text {
+                                            width: 120px;
+                                            text: "Linked apps";
+                                            vertical-alignment: center;
+                                            color: Theme.muted;
+                                        }
+                                        Field {
+                                            horizontal-stretch: 1;
+                                            text: root.edit-apps;
+                                            placeholder: "cs2.exe  valorant.exe";
+                                            edited(t) => { root.profile-field("apps", t); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        spacing: 8px;
+                                        Btn {
+                                            text: "Link the app in front";
+                                            clicked => { root.profile-field("app-front", ""); }
+                                        }
+                                        if i > 0 : Btn {
+                                            text: "Delete profile";
+                                            clicked => { root.profile-delete(); }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.profiles.length > 0 : Rectangle { height: 44px; }
+
+                            // generic sections
+                            for sec in root.sections : VerticalLayout {
+                                padding-bottom: 40px;
+                                if sec.title != "" : Text {
+                                    text: sec.title;
+                                    height: 30px;
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    color: Theme.muted;
+                                }
+                                for r in sec.rows : SettingRow {
+                                    item: r;
+                                    toggle => { root.row-toggle(r.id); }
+                                    range(v) => { root.row-range(r.id, v); }
+                                    seg(i) => { root.row-seg(r.id, i); }
+                                    button => { root.row-button(r.id); }
+                                    chip(i) => { root.row-chip(r.id, i); }
+                                    swatch(i) => { root.row-swatch(r.id, i); }
+                                    select(i) => { root.row-select(r.id, i); }
+                                    edit(t) => { root.row-edit(r.id, t); }
+                                }
+                            }
+                        }
+                    }
+                }
+                // scroll indicator
+                if flick.content-height > flick.height : Rectangle {
+                    x: parent.width - 6px;
+                    y: -flick.content-y / flick.content-height * flick.height;
+                    width: 3px;
+                    height: Math.max(24px, flick.height * flick.height / flick.content-height);
+                    border-radius: 1.5px;
+                    background: Theme.line2;
+                }
+                if root.toast != "" : Rectangle {
+                    x: parent.width - self.width - 24px;
+                    y: parent.height - self.height - 24px;
+                    width: Math.min(420px, tt.preferred-width + 32px);
+                    height: tt.preferred-height + 24px;
+                    border-radius: 10px;
+                    background: Theme.popup;
+                    border-width: 1px;
+                    border-color: Theme.line2;
+                    tt := Text {
+                        x: 16px;
+                        y: 12px;
+                        height: self.preferred-height;
+                        width: parent.width - 32px;
+                        text: root.toast;
+                        font-size: 12.5px;
+                        color: Theme.text2;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

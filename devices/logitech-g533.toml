@@ -1,0 +1,6 @@
+id = "logitech-g533"
+version = 1
+match = ["046D:0A66"]
+name = "G533"
+kind = "headset"
+link = "Wireless"

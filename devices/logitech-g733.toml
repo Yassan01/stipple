@@ -1,0 +1,8 @@
+id = "logitech-g733"
+version = 1
+match = ["046D:0AB5"]
+name = "G733"
+kind = "headset"
+link = "Wireless"
+firmware = "https://support.logi.com/hc/en-us/articles/360059641133"
+zones = ["Logo", "Strip"]

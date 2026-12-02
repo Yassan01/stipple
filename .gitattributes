@@ -1,0 +1,6 @@
+# Update checksums are computed on the files GitHub serves, so device files and
+# the update list must have the same bytes everywhere: LF, never CRLF.
+*.toml text eol=lf
+*.rs text eol=lf
+*.slint text eol=lf
+*.md text eol=lf

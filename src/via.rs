@@ -1,0 +1,274 @@
+//! QMK / VIA raw HID (usage page 0xFF60, 32-byte reports) plus Keychron's
+//! extensions, including the analog (Hall effect) matrix commands.
+
+use crate::hid::Link;
+use std::time::Duration;
+
+pub const VIA_PAGE: u16 = 0xFF60;
+pub const VIA_USAGE: u16 = 0x61;
+
+pub mod cmd {
+    pub const PROTOCOL_VERSION: u8 = 0x01;
+    pub const GET_KEYCODE: u8 = 0x04;
+    pub const SET_KEYCODE: u8 = 0x05;
+    pub const CUSTOM_SET: u8 = 0x07;
+    pub const CUSTOM_GET: u8 = 0x08;
+    pub const CUSTOM_SAVE: u8 = 0x09;
+    pub const LAYER_COUNT: u8 = 0x11;
+    pub const KEYMAP_BUFFER_GET: u8 = 0x12;
+    pub const KC_PROTOCOL: u8 = 0xA0;
+    pub const KC_FIRMWARE: u8 = 0xA1;
+    pub const KC_FEATURES: u8 = 0xA2;
+    pub const KC_DEFAULT_LAYER: u8 = 0xA3;
+    pub const KC_ANALOG: u8 = 0xA9;
+}
+
+/// Analog matrix sub-commands (byte 1 after 0xA9).
+pub mod am {
+    pub const VERSION: u8 = 0x01;
+    pub const PROFILES_INFO: u8 = 0x10;
+    pub const SELECT_PROFILE: u8 = 0x11;
+    pub const PROFILE_RAW: u8 = 0x12;
+    pub const SET_TRAVEL: u8 = 0x14;
+    pub const SET_ADVANCE_MODE: u8 = 0x15;
+    pub const SET_SOCD: u8 = 0x16;
+    pub const RESET_PROFILE: u8 = 0x1E;
+    pub const SAVE_PROFILE: u8 = 0x1F;
+}
+
+/// VIA custom value channel for QMK RGB matrix and its value ids.
+pub const CH_RGB_MATRIX: u8 = 3;
+pub const RGB_BRIGHTNESS: u8 = 1;
+pub const RGB_EFFECT: u8 = 2;
+pub const RGB_SPEED: u8 = 3;
+pub const RGB_COLOR: u8 = 4;
+
+pub struct Via {
+    pub link: Link,
+}
+
+impl Via {
+    pub fn new(link: Link) -> Self {
+        Via { link }
+    }
+
+    /// Sends one 32-byte report and returns the echoed reply.
+    pub fn send(&self, data: &[u8]) -> Option<[u8; 32]> {
+        let mut msg = [0u8; 33];
+        let n = data.len().min(32);
+        msg[1..1 + n].copy_from_slice(&data[..n]);
+        self.link.flush();
+        if !self.link.write(&msg) {
+            return None;
+        }
+        let c0 = data[0];
+        let c1 = if c0 == cmd::KC_ANALOG { data.get(1).copied() } else { None };
+        let r = self.link.wait(Duration::from_millis(500), |r| {
+            !r.is_empty() && (r[0] == c0 || r[0] == 0xFF) && c1.map_or(true, |c| r.len() > 1 && r[1] == c)
+        })?;
+        if r[0] == 0xFF && c0 != 0xFF {
+            return None; // unhandled
+        }
+        let mut out = [0u8; 32];
+        let m = r.len().min(32);
+        out[..m].copy_from_slice(&r[..m]);
+        Some(out)
+    }
+
+    pub fn protocol_version(&self) -> Option<u16> {
+        self.send(&[cmd::PROTOCOL_VERSION]).map(|r| u16::from_be_bytes([r[1], r[2]]))
+    }
+
+    pub fn layer_count(&self) -> Option<u8> {
+        self.send(&[cmd::LAYER_COUNT]).map(|r| r[1])
+    }
+
+    pub fn keycode(&self, layer: u8, row: u8, col: u8) -> Option<u16> {
+        self.send(&[cmd::GET_KEYCODE, layer, row, col]).map(|r| u16::from_be_bytes([r[4], r[5]]))
+    }
+
+    pub fn set_keycode(&self, layer: u8, row: u8, col: u8, kc: u16) -> bool {
+        self.send(&[cmd::SET_KEYCODE, layer, row, col, (kc >> 8) as u8, kc as u8]).is_some()
+    }
+
+    /// Whole keymap: layers × rows × cols keycodes, read 28 bytes at a time.
+    pub fn keymap(&self, layers: u8, rows: u8, cols: u8) -> Option<Vec<u16>> {
+        let total = layers as usize * rows as usize * cols as usize * 2;
+        let mut bytes = Vec::with_capacity(total);
+        while bytes.len() < total {
+            let off = bytes.len() as u16;
+            let size = (total - bytes.len()).min(28) as u8;
+            let r = self.send(&[cmd::KEYMAP_BUFFER_GET, (off >> 8) as u8, off as u8, size])?;
+            bytes.extend_from_slice(&r[4..4 + size as usize]);
+        }
+        Some(bytes.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+    }
+
+    pub fn custom_get(&self, ch: u8, id: u8) -> Option<[u8; 32]> {
+        self.send(&[cmd::CUSTOM_GET, ch, id])
+    }
+
+    pub fn custom_set(&self, ch: u8, id: u8, val: &[u8]) -> bool {
+        let mut m = vec![cmd::CUSTOM_SET, ch, id];
+        m.extend_from_slice(val);
+        self.send(&m).is_some()
+    }
+
+    pub fn custom_save(&self, ch: u8) -> bool {
+        self.send(&[cmd::CUSTOM_SAVE, ch]).is_some()
+    }
+
+    // ---- Keychron ----
+
+    pub fn kc_firmware(&self) -> Option<String> {
+        let r = self.send(&[cmd::KC_FIRMWARE])?;
+        let s: String = r[1..].iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+        Some(s.trim().to_string())
+    }
+
+    pub fn kc_features(&self) -> Option<u8> {
+        self.send(&[cmd::KC_FEATURES]).map(|r| r[2])
+    }
+
+    pub fn kc_default_layer(&self) -> Option<u8> {
+        self.send(&[cmd::KC_DEFAULT_LAYER]).map(|r| r[1])
+    }
+
+    pub fn am(&self, sub: u8, args: &[u8]) -> Option<[u8; 32]> {
+        let mut m = vec![cmd::KC_ANALOG, sub];
+        m.extend_from_slice(args);
+        self.send(&m)
+    }
+
+    /// Commands that answer with a status byte: true when it's 0 (ok).
+    pub fn am_ok(&self, sub: u8, args: &[u8]) -> bool {
+        matches!(self.am(sub, args), Some(r) if r[2] == 0)
+    }
+
+    /// (current profile, profile count, profile size, OKMC slots, SOCD slots)
+    pub fn am_profiles(&self) -> Option<(u8, u8, u16, u8, u8)> {
+        let r = self.am(am::PROFILES_INFO, &[])?;
+        Some((r[2], r[3], u16::from_le_bytes([r[4], r[5]]), r[6], r[7]))
+    }
+
+    pub fn am_profile_raw(&self, profile: u8, size: u16) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(size as usize);
+        while out.len() < size as usize {
+            let off = out.len() as u16;
+            let n = (size as usize - out.len()).min(26) as u8;
+            let r = self.am(am::PROFILE_RAW, &[profile, off as u8, (off >> 8) as u8, n])?;
+            out.extend_from_slice(&r[6..6 + n as usize]);
+        }
+        Some(out)
+    }
+
+    /// Sets travel for the whole profile (`keys` = None, mode must be 1 or 2)
+    /// or for the keys in `keys` (rows × 21 cols).
+    pub fn am_set_travel(&self, profile: u8, mode: u8, act: u8, sens: u8, rls: u8, keys: Option<&[(u8, u8)]>) -> bool {
+        let mut a = vec![profile, mode, act.min(39), sens, rls, keys.is_none() as u8];
+        let mut masks = [0u32; 6];
+        if let Some(ks) = keys {
+            for &(r, c) in ks {
+                if (r as usize) < 6 && c < 24 {
+                    masks[r as usize] |= 1 << c;
+                }
+            }
+        }
+        for m in masks {
+            let b = m.to_le_bytes();
+            a.extend_from_slice(&b[..3]);
+        }
+        self.am_ok(am::SET_TRAVEL, &a)
+    }
+
+    pub fn am_set_socd(&self, profile: u8, k1: (u8, u8), k2: (u8, u8), index: u8, kind: u8) -> bool {
+        self.am_ok(am::SET_SOCD, &[profile, k1.0, k1.1, k2.0, k2.1, index, kind])
+    }
+
+    pub fn am_save(&self, profile: u8) -> bool {
+        self.am_ok(am::SAVE_PROFILE, &[profile])
+    }
+
+    pub fn am_select(&self, profile: u8) -> bool {
+        self.am_ok(am::SELECT_PROFILE, &[profile])
+    }
+}
+
+/// One key's analog settings, unpacked from the firmware's 32-bit field.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyCfg {
+    pub mode: u8,   // 0 follow global, 1 regular, 2 rapid trigger, 3 DKS, ...
+    pub act: u8,    // actuation point, 0.1 mm
+    pub sens: u8,   // rapid trigger press sensitivity, 0.1 mm... see scale
+    pub rls: u8,    // rapid trigger release sensitivity
+    pub adv: u8,
+    pub adv_data: u8,
+}
+
+impl KeyCfg {
+    pub fn from_u32(v: u32) -> Self {
+        KeyCfg {
+            mode: (v & 0x3) as u8,
+            act: ((v >> 2) & 0x3F) as u8,
+            sens: ((v >> 8) & 0x3F) as u8,
+            rls: ((v >> 14) & 0x3F) as u8,
+            adv: ((v >> 20) & 0xF) as u8,
+            adv_data: (v >> 24) as u8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SocdPair {
+    pub k1: (u8, u8),
+    pub k2: (u8, u8),
+    pub kind: u8,
+}
+
+/// Parsed analog profile (global config, per-key configs, SOCD pairs, name).
+#[derive(Clone, Debug, Default)]
+pub struct AnalogProfile {
+    pub global: KeyCfg,
+    pub keys: Vec<KeyCfg>, // rows × 21
+    pub socd: Vec<SocdPair>,
+    pub name: String,
+}
+
+pub const AM_ROWS: usize = 6;
+pub const AM_COLS: usize = 21;
+
+impl AnalogProfile {
+    pub fn parse(raw: &[u8], okmc: usize, socd: usize) -> Option<Self> {
+        let u = |o: usize| -> Option<u32> { raw.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) };
+        let mut p = AnalogProfile { global: KeyCfg::from_u32(u(0)?), ..Default::default() };
+        let mut o = 4;
+        for _ in 0..AM_ROWS * AM_COLS {
+            p.keys.push(KeyCfg::from_u32(u(o)?));
+            o += 4;
+        }
+        o += okmc * 19;
+        for _ in 0..socd {
+            let b = raw.get(o..o + 3)?;
+            // packed: key1 row:3 col:5, key2 row:3 col:5, type
+            let k1 = (b[0] & 0x7, b[0] >> 3);
+            let k2 = (b[1] & 0x7, b[1] >> 3);
+            if b[2] != 0 {
+                p.socd.push(SocdPair { k1, k2, kind: b[2] });
+            }
+            o += 3;
+        }
+        if let Some(n) = raw.get(o..o + 30) {
+            p.name = n.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+        }
+        Some(p)
+    }
+
+    pub fn key(&self, r: usize, c: usize) -> KeyCfg {
+        let k = self.keys.get(r * AM_COLS + c).copied().unwrap_or_default();
+        if k.mode == 0 {
+            KeyCfg { adv: k.adv, adv_data: k.adv_data, ..self.global }
+        } else {
+            k
+        }
+    }
+}

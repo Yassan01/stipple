@@ -1,0 +1,3 @@
+/target
+# test update list made by updates/make-manifest.ps1 -Local
+/updates/local.toml

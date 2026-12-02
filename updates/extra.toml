@@ -1,0 +1,18 @@
+# Hand-edited part of the update list. make-manifest.ps1 copies this to the top
+# of stipple.toml and adds a [[driver]] entry for every file in devices/.
+
+# A Stipple release. Uncomment when a release is published on GitHub; clients
+# whose build is older get a notification with this link.
+# [app]
+# version = "0.2.0"
+# url = "https://github.com/Yassan01/stipple/releases/tag/v0.2.0"
+# notes = "What changed, in one line."
+
+# Firmware: Stipple only announces it; it's flashed with the maker's tool.
+# `match` is the VID:PID shown on the device's Device tab, and `version` is
+# compared number by number with what the device reports.
+# [[firmware]]
+# match = "046D:0AB5"
+# version = "U1 38.00.B0140"
+# url = "https://support.logi.com/hc/en-us/articles/360059641133"
+# notes = "G733 headset firmware."

@@ -1,0 +1,327 @@
+//! Device thread for one VIA keyboard, with Keychron's analog (Hall effect)
+//! extensions when the firmware has them.
+
+use crate::config::{Settings, Value};
+use crate::descriptor::Descriptor;
+use crate::devices::*;
+use crate::hid::Link;
+use crate::via::{self, AnalogProfile, Via, AM_COLS, AM_ROWS};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// WASD and their opposing pairs on ISO and ANSI Keychron boards.
+pub const W: (u8, u8) = (2, 2);
+pub const A: (u8, u8) = (3, 1);
+pub const S: (u8, u8) = (3, 2);
+pub const D: (u8, u8) = (3, 3);
+
+struct Kb {
+    v: Via,
+    st: DevState,
+    want: Settings,
+    ctx: Arc<Ctx>,
+    okmc: usize,
+    socd: usize,
+    size: u16,
+    save_am: Option<Instant>,
+    save_rgb: Option<Instant>,
+    rgb_dirty: Vec<String>,
+    rgb_at: Option<Instant>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: Option<Arc<Descriptor>>, rx: Receiver<Cmd>, ctx: Arc<Ctx>) {
+    let mut st = DevState { key: key.clone(), vid, pid, protocol: "QMK / VIA".into(), kind: Kind::Keyboard, ..Default::default() };
+    st.name = desc.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| product.trim_start_matches("Keychron ").to_string());
+    st.link = desc.as_ref().and_then(|d| d.link.clone()).unwrap_or_else(|| "USB".into());
+    st.desc = desc;
+    let want = ctx.settings(&key);
+    let mut k = Kb { v: Via::new(link), st, want, ctx, okmc: 0, socd: 0, size: 0, save_am: None, save_rgb: None, rgb_dirty: vec![], rgb_at: None };
+    k.init();
+    loop {
+        let now = Instant::now();
+        let next = [k.save_am, k.save_rgb, k.rgb_at].into_iter().flatten().min().unwrap_or(now + Duration::from_secs(3600));
+        match rx.recv_timeout(next.saturating_duration_since(now)) {
+            Ok(Cmd::Set(key, v)) => k.set(&key, v),
+            Ok(Cmd::Apply(s)) => k.apply(s),
+            Ok(Cmd::Poll) => {
+                if !k.st.online {
+                    k.init()
+                }
+            }
+            Ok(Cmd::Input) => {}
+            Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                k.flush_saves();
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        if k.rgb_at.is_some_and(|t| t <= now) {
+            k.rgb_at = None;
+            k.write_rgb();
+        }
+        if k.save_am.is_some_and(|t| t <= now) || k.save_rgb.is_some_and(|t| t <= now) {
+            k.flush_saves();
+        }
+        if k.v.link.dead.get() {
+            return;
+        }
+    }
+}
+
+impl Kb {
+    fn publish(&mut self) {
+        self.ctx.publish(&mut self.st);
+    }
+
+    fn init(&mut self) {
+        let Some(proto) = self.v.protocol_version() else {
+            self.st.online = false;
+            self.st.status = "Not answering on its VIA interface".into();
+            self.publish();
+            return;
+        };
+        self.st.online = true;
+        self.st.status.clear();
+        let layers = self.v.layer_count().unwrap_or(1);
+        let layout = self.st.desc.as_ref().and_then(|d| d.layout.clone());
+        let mut kb = Keyboard { layers, ..Default::default() };
+        if let Some(l) = &layout {
+            kb.rows = l.rows;
+            kb.cols = l.cols;
+            kb.layout = Arc::new(l.parse());
+            kb.keymap = self.v.keymap(layers, l.rows, l.cols).unwrap_or_default();
+        }
+        let d = self.st.desc.clone();
+        kb.layer_names = (0..layers)
+            .map(|i| d.as_ref().and_then(|d| d.layer_names.get(i as usize).cloned()).unwrap_or_else(|| format!("Layer {i}")))
+            .collect();
+        kb.effects = d.as_ref().map(|d| d.effects.clone()).unwrap_or_default();
+        let fw = self.v.kc_firmware();
+        let feats = self.v.kc_features().unwrap_or(0);
+        kb.default_layer = self.v.kc_default_layer().unwrap_or(0);
+        if feats & 0x08 != 0 {
+            if let Some((cur, n, size, okmc, socd)) = self.v.am_profiles() {
+                self.okmc = okmc as usize;
+                self.socd = socd as usize;
+                self.size = size;
+                kb.slot = cur;
+                kb.slots = n;
+                kb.analog = self.read_profile(cur);
+            }
+        }
+        let get = |id| self.v.custom_get(via::CH_RGB_MATRIX, id);
+        if let (Some(b), Some(e), Some(s), Some(c)) = (get(via::RGB_BRIGHTNESS), get(via::RGB_EFFECT), get(via::RGB_SPEED), get(via::RGB_COLOR)) {
+            kb.rgb = Some(Rgb { bright: b[3], effect: e[3], speed: s[3], hue: c[3], sat: c[4] });
+        }
+        self.st.firmware = fw.clone().unwrap_or_default();
+        let fwshort = self.st.firmware.split_whitespace().next().unwrap_or("").to_string();
+        self.st.meta = vec!["Keyboard".into(), self.st.link.clone(), format!("{:04X}:{:04X}", self.st.vid, self.st.pid), format!("VIA {}", proto)];
+        if kb.analog.is_some() {
+            self.st.meta.push("Hall effect".into());
+        }
+        if !fwshort.is_empty() {
+            self.st.meta.push(fwshort);
+        }
+        if layout.is_none() {
+            self.st.status = "No layout for this keyboard yet. Lighting works; add a device descriptor for the keymap.".into();
+        }
+        self.st.keyboard = Some(kb);
+        // a profile may ask for a different analog slot
+        if let Some(s) = self.want.get("slot").and_then(|v| v.int()) {
+            self.select_slot(s as u8);
+        }
+        self.publish();
+    }
+
+    fn read_profile(&self, slot: u8) -> Option<AnalogProfile> {
+        let raw = self.v.am_profile_raw(slot, self.size)?;
+        AnalogProfile::parse(&raw, self.okmc, self.socd)
+    }
+
+    fn kb(&mut self) -> Option<&mut Keyboard> {
+        self.st.keyboard.as_mut()
+    }
+
+    fn select_slot(&mut self, s: u8) {
+        let Some(kb) = self.st.keyboard.as_ref() else { return };
+        if s >= kb.slots || s == kb.slot {
+            return;
+        }
+        self.flush_saves();
+        if self.v.am_select(s) {
+            let p = self.read_profile(s);
+            if let Some(kb) = self.kb() {
+                kb.slot = s;
+                kb.analog = p;
+            }
+        }
+    }
+
+    fn apply(&mut self, s: Settings) {
+        self.want.extend(s);
+        if let Some(sl) = self.want.get("slot").and_then(|v| v.int()) {
+            self.select_slot(sl as u8);
+        }
+        self.publish();
+    }
+
+    fn reload_profile(&mut self) {
+        let slot = self.st.keyboard.as_ref().map(|k| k.slot).unwrap_or(0);
+        if let Some(p) = self.read_profile(slot) {
+            if let Some(kb) = self.kb() {
+                kb.analog = Some(p);
+            }
+        }
+    }
+
+    /// Apply `f` to the travel config of `keys`, grouping keys that end up
+    /// with the same values into one command each.
+    fn travel(&mut self, keys: &[(u8, u8)], f: impl Fn(via::KeyCfg) -> via::KeyCfg) -> bool {
+        let Some(kb) = self.st.keyboard.as_ref() else { return false };
+        let Some(p) = kb.analog.as_ref() else { return false };
+        let slot = kb.slot;
+        let mut groups: Vec<(via::KeyCfg, Vec<(u8, u8)>)> = Vec::new();
+        for &(r, c) in keys {
+            let mut n = f(p.key(r as usize, c as usize));
+            n.mode = n.mode.clamp(1, 2);
+            match groups.iter_mut().find(|g| g.0.mode == n.mode && g.0.act == n.act && g.0.sens == n.sens && g.0.rls == n.rls) {
+                Some(g) => g.1.push((r, c)),
+                None => groups.push((n, vec![(r, c)])),
+            }
+        }
+        let mut ok = true;
+        for (cfg, ks) in groups {
+            ok &= self.v.am_set_travel(slot, cfg.mode, cfg.act.clamp(1, 39), cfg.sens.clamp(1, 40), cfg.rls.clamp(1, 40), Some(&ks));
+        }
+        ok
+    }
+
+    fn all_keys(&self) -> Vec<(u8, u8)> {
+        let Some(kb) = self.st.keyboard.as_ref() else { return vec![] };
+        if kb.layout.is_empty() {
+            (0..AM_ROWS as u8).flat_map(|r| (0..AM_COLS as u8).map(move |c| (r, c))).collect()
+        } else {
+            kb.layout.iter().map(|k| (k.row, k.col)).collect()
+        }
+    }
+
+    fn set(&mut self, key: &str, v: Value) {
+        let mut analog = false;
+        match key {
+            "km" => {
+                if let Some(&[l, r, c, kc]) = v.list().map(|l| l) {
+                    if self.v.set_keycode(l as u8, r as u8, c as u8, kc as u16) {
+                        if let Some(kb) = self.kb() {
+                            let i = (l as usize * kb.rows as usize + r as usize) * kb.cols as usize + c as usize;
+                            if let Some(x) = kb.keymap.get_mut(i) {
+                                *x = kc as u16;
+                            }
+                        }
+                    }
+                }
+            }
+            "slot" => {
+                if let Some(s) = v.int() {
+                    self.want.insert("slot".into(), v.clone());
+                    self.select_slot(s as u8);
+                }
+            }
+            "act.all" => {
+                if let Some(a) = v.int() {
+                    let keys = self.all_keys();
+                    analog = self.travel(&keys, |k| via::KeyCfg { act: a as u8, ..k });
+                    if let Some(p) = self.st.keyboard.as_ref().and_then(|k| k.analog.as_ref()) {
+                        let g = p.global;
+                        let slot = self.st.keyboard.as_ref().unwrap().slot;
+                        self.v.am_set_travel(slot, g.mode.clamp(1, 2), a as u8, g.sens.max(1), g.rls.max(1), None);
+                    }
+                }
+            }
+            "act.keys" => {
+                // [act, r1, c1, r2, c2, ...]
+                if let Some(l) = v.list() {
+                    if l.len() >= 3 {
+                        let a = l[0] as u8;
+                        let keys: Vec<(u8, u8)> = l[1..].chunks(2).filter(|c| c.len() == 2).map(|c| (c[0] as u8, c[1] as u8)).collect();
+                        analog = self.travel(&keys, |k| via::KeyCfg { act: a, ..k });
+                    }
+                }
+            }
+            "rt" => {
+                if let Some(on) = v.bool() {
+                    let keys = self.all_keys();
+                    analog = self.travel(&keys, |k| via::KeyCfg { mode: if on { 2 } else { 1 }, ..k });
+                }
+            }
+            "rt.press" | "rt.release" => {
+                if let Some(x) = v.int() {
+                    let keys = self.all_keys();
+                    let press = key == "rt.press";
+                    analog = self.travel(&keys, |k| if press { via::KeyCfg { sens: x as u8, ..k } } else { via::KeyCfg { rls: x as u8, ..k } });
+                }
+            }
+            "socd" => {
+                if let Some(t) = v.int() {
+                    let slot = self.st.keyboard.as_ref().map(|k| k.slot).unwrap_or(0);
+                    let t = t.clamp(0, 6) as u8;
+                    analog = self.v.am_set_socd(slot, A, D, 0, t) & self.v.am_set_socd(slot, W, S, 1, t);
+                }
+            }
+            k if k.starts_with("rgb.") => {
+                if let (Some(x), Some(kb)) = (v.int(), self.st.keyboard.as_mut()) {
+                    if let Some(rgb) = kb.rgb.as_mut() {
+                        let x = x.clamp(0, 255) as u8;
+                        match k {
+                            "rgb.bright" => rgb.bright = x,
+                            "rgb.effect" => rgb.effect = x,
+                            "rgb.speed" => rgb.speed = x,
+                            "rgb.hue" => rgb.hue = x,
+                            "rgb.sat" => rgb.sat = x,
+                            _ => {}
+                        }
+                        if !self.rgb_dirty.iter().any(|d| d == k) {
+                            self.rgb_dirty.push(k.to_string());
+                        }
+                        self.rgb_at = Some(Instant::now() + Duration::from_millis(40));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if analog {
+            self.reload_profile();
+            self.save_am = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        self.publish();
+    }
+
+    fn write_rgb(&mut self) {
+        let Some(rgb) = self.st.keyboard.as_ref().and_then(|k| k.rgb.clone()) else { return };
+        for k in std::mem::take(&mut self.rgb_dirty) {
+            let _ = match k.as_str() {
+                "rgb.bright" => self.v.custom_set(via::CH_RGB_MATRIX, via::RGB_BRIGHTNESS, &[rgb.bright]),
+                "rgb.effect" => self.v.custom_set(via::CH_RGB_MATRIX, via::RGB_EFFECT, &[rgb.effect]),
+                "rgb.speed" => self.v.custom_set(via::CH_RGB_MATRIX, via::RGB_SPEED, &[rgb.speed]),
+                _ => self.v.custom_set(via::CH_RGB_MATRIX, via::RGB_COLOR, &[rgb.hue, rgb.sat]),
+            };
+        }
+        self.save_rgb = Some(Instant::now() + Duration::from_millis(1500));
+    }
+
+    fn flush_saves(&mut self) {
+        if self.save_am.take().is_some() {
+            if let Some(slot) = self.st.keyboard.as_ref().map(|k| k.slot) {
+                self.v.am_save(slot);
+            }
+        }
+        if self.rgb_at.take().is_some() {
+            self.write_rgb();
+        }
+        if self.save_rgb.take().is_some() {
+            self.v.custom_save(via::CH_RGB_MATRIX);
+        }
+    }
+}

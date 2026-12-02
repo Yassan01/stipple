@@ -1,0 +1,262 @@
+//! `stipple --probe`: read-only dump of every HID device and what our
+//! protocol drivers can learn from it. Nothing is written to any device
+//! except read requests.
+
+use crate::hid::{self, Link, PhysDev};
+use crate::hidpp::{self, feat, Hidpp};
+use crate::via::{self, Via};
+use hidapi::HidApi;
+use std::fmt::Write as _;
+
+pub fn run() -> String {
+    let mut o = String::new();
+    let mut api = match { #[allow(deprecated)] HidApi::new_without_enumerate() } {
+        Ok(a) => a,
+        Err(e) => return format!("hidapi: {e}\n"),
+    };
+    let devs = hid::enumerate(&mut api);
+    let _ = writeln!(o, "Stipple {} device probe\n", env!("CARGO_PKG_VERSION"));
+    for d in &devs {
+        let _ = writeln!(o, "{:04X}:{:04X}  {} / {}  serial={:?} rel={:04X}", d.vid, d.pid, d.manufacturer, d.product, d.serial, d.release);
+        for i in &d.ifaces {
+            let _ = writeln!(o, "    MI_{:02} page {:04X} usage {:04X}", i.interface, i.usage_page, i.usage);
+        }
+    }
+    let _ = writeln!(o);
+    for d in &devs {
+        if d.vid == 0x046D && (d.has_page(0xFF00) || d.has_page(0xFF43)) {
+            probe_logitech(&api, d, &mut o);
+        }
+        if d.has_usage(via::VIA_PAGE, via::VIA_USAGE) {
+            probe_via(&api, d, &mut o);
+        }
+    }
+    o
+}
+
+pub fn hidpp_paths(d: &PhysDev) -> Option<(std::ffi::CString, Vec<std::ffi::CString>)> {
+    let reads: Vec<_> = d.ifaces.iter().filter(|i| i.usage_page == 0xFF00 || i.usage_page == 0xFF43).map(|i| i.path.clone()).collect();
+    let long = d
+        .ifaces
+        .iter()
+        .find(|i| (i.usage_page == 0xFF00 && i.usage == 2) || (i.usage_page == 0xFF43 && i.usage == 0x0202))
+        .or_else(|| d.ifaces.iter().find(|i| i.usage_page == 0xFF00 || i.usage_page == 0xFF43))?;
+    Some((long.path.clone(), reads))
+}
+
+fn probe_logitech(api: &HidApi, d: &PhysDev, o: &mut String) {
+    let _ = writeln!(o, "== HID++ {:04X}:{:04X} {}", d.vid, d.pid, d.product);
+    let Some((w, reads)) = hidpp_paths(d) else { return };
+    if let (Some(short), true) = (d.find(0xFF00, 1), d.has_usage(0xFF00, 2)) {
+        if let Some(l) = Link::open(api, &short.path, &reads, None) {
+            for q in [
+                [0x10u8, 0xFF, 0x81, 0x02, 0, 0, 0],
+                [0x10, 0xFF, 0x83, 0xB5, 0x20, 0, 0],
+                [0x10, 0xFF, 0x83, 0xB5, 0x40, 0, 0],
+                [0x10, 0xFF, 0x81, 0xF1, 0x01, 0, 0],
+                [0x10, 0xFF, 0x81, 0xF1, 0x02, 0, 0],
+            ] {
+                l.write(&q);
+                let r = l.wait(std::time::Duration::from_millis(500), |r| {
+                    r.len() > 3 && r[1] == 0xFF && (r[2] == q[2] || r[2] == 0x8F) && r[3] == q[3]
+                });
+                let _ = writeln!(o, "  receiver reg {:02X} {:02X} {:02X}: {:02X?}", q[2], q[3], q[4], r);
+            }
+            let _ = writeln!(o, "  receiver unsolicited: {:02X?}", l.take_unsolicited());
+        }
+    }
+    for idx in [0xFFu8, 1, 2, 3] {
+        let Some(link) = Link::open(api, &w, &reads, None) else {
+            let _ = writeln!(o, "   cannot open");
+            return;
+        };
+        let mut h = Hidpp::new(link, idx);
+        let mut pr = h.ping();
+        if idx == 1 && pr.is_err() {
+            for _ in 0..3 {
+                pr = h.request_t(0, 1, &[0, 0, 0x5A], std::time::Duration::from_millis(2500)).map(|r| (r[0], r[1]));
+                if pr.is_ok() {
+                    break;
+                }
+            }
+        }
+        match pr {
+            Ok((maj, min)) => {
+                let _ = writeln!(o, "  index {idx:#04X}: HID++ {maj}.{min}");
+                if maj < 2 {
+                    continue;
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(o, "  index {idx:#04X}: {e:?}");
+                continue;
+            }
+        }
+        if let Ok(fs) = h.all_features() {
+            for (id, i, ty, ver) in fs {
+                let _ = writeln!(o, "     [{i:2}] {id:04X} {:<20} type {ty:02X} v{ver}", hidpp::feature_name(id));
+            }
+        }
+        let _ = writeln!(o, "     name: {:?}", h.name());
+        let _ = writeln!(o, "     firmware: {:?}", h.firmware());
+        let _ = writeln!(o, "     battery: {:?}", h.battery());
+        if h.has(feat::ADJUSTABLE_DPI) {
+            let _ = writeln!(o, "     dpi: {:?}", h.dpi());
+        }
+        if h.has(feat::REPORT_RATE) {
+            let _ = writeln!(o, "     report rate: {:?}", h.report_rate());
+        }
+        if h.has(feat::ONBOARD_PROFILES) {
+            let _ = writeln!(o, "     onboard mode: {:?}", h.onboard_mode());
+            let _ = writeln!(o, "     onboard info: {:02X?}", h.call(feat::ONBOARD_PROFILES, 0, &[]));
+            let _ = writeln!(o, "     onboard current: {:02X?}", h.call(feat::ONBOARD_PROFILES, 4, &[]));
+            let _ = writeln!(o, "     onboard dpi index: {:02X?}", h.call(feat::ONBOARD_PROFILES, 11, &[]));
+            for (sec, off) in [(0u16, 0u16), (1, 0), (1, 16), (1, 32), (1, 48), (1, 64), (1, 80), (1, 96), (1, 240)] {
+                let r = h.call(feat::ONBOARD_PROFILES, 5, &[(sec >> 8) as u8, sec as u8, (off >> 8) as u8, off as u8]);
+                let _ = writeln!(o, "     memory {sec:04X}+{off:03}: {:02X?}", r);
+            }
+        }
+        if h.has(feat::SIDETONE) {
+            let _ = writeln!(o, "     sidetone: {:?}", h.sidetone());
+        }
+        if h.has(feat::EQUALIZER) {
+            let _ = writeln!(o, "     eq info: {:02X?}", h.call(feat::EQUALIZER, 0, &[]));
+            let _ = writeln!(o, "     eq freqs 0: {:02X?}", h.call(feat::EQUALIZER, 1, &[0]));
+            let _ = writeln!(o, "     eq freqs 7: {:02X?}", h.call(feat::EQUALIZER, 1, &[7]));
+            let _ = writeln!(o, "     eq gains: {:02X?}", h.call(feat::EQUALIZER, 2, &[0]));
+        }
+        if h.has(feat::COLOR_LED_EFFECTS) {
+            let info = h.call(feat::COLOR_LED_EFFECTS, 0, &[]);
+            let _ = writeln!(o, "     led info: {:02X?}", info);
+            if let Ok(info) = info {
+                for z in 0..info[0].min(4) {
+                    let zi = h.call(feat::COLOR_LED_EFFECTS, 1, &[z]);
+                    let _ = writeln!(o, "       zone {z}: {:02X?}", zi);
+                    if let Ok(zi) = zi {
+                        for e in 0..zi[3].min(12) {
+                            let _ = writeln!(o, "         effect {e}: {:02X?}", h.call(feat::COLOR_LED_EFFECTS, 2, &[z, e]));
+                        }
+                    }
+                }
+            }
+        }
+        if h.has(feat::RGB_EFFECTS) {
+            let info = h.call(feat::RGB_EFFECTS, 0, &[0xFF, 0xFF, 0]);
+            let _ = writeln!(o, "     rgb effects info: {:02X?}", info);
+            if let Ok(info) = info {
+                for z in 0..info[2].min(4) {
+                    let zi = h.call(feat::RGB_EFFECTS, 0, &[z, 0xFF, 0]);
+                    let _ = writeln!(o, "       zone {z}: {:02X?}", zi);
+                    if let Ok(zi) = zi {
+                        for e in 0..zi[4].min(12) {
+                            let _ = writeln!(o, "         effect {e}: {:02X?}", h.call(feat::RGB_EFFECTS, 0, &[z, e, 0]));
+                        }
+                    }
+                }
+            }
+            let _ = writeln!(o, "     rgb sw control: {:02X?}", h.call(feat::RGB_EFFECTS, 5, &[0]));
+        }
+        if h.has(0x8110) {
+            let _ = writeln!(o, "     button spy count: {:02X?}", h.call(0x8110, 0, &[]));
+            let _ = writeln!(o, "     button remapping: {:02X?}", h.call(0x8110, 3, &[]));
+        }
+        if h.has(feat::REPROG_V4) {
+            if let Ok(c) = h.controls() {
+                for (cid, fl, add) in c {
+                    let _ = writeln!(o, "     control cid {cid:#06X} flags {fl:#04X} add {add:#04X}");
+                }
+            }
+        }
+        let un = h.link.take_unsolicited();
+        if !un.is_empty() {
+            let _ = writeln!(o, "     unsolicited: {:02X?}", un);
+        }
+    }
+    let _ = writeln!(o);
+}
+
+fn probe_via(api: &HidApi, d: &PhysDev, o: &mut String) {
+    let _ = writeln!(o, "== VIA {:04X}:{:04X} {}", d.vid, d.pid, d.product);
+    let i = d.find(via::VIA_PAGE, via::VIA_USAGE).unwrap();
+    let Some(link) = Link::open(api, &i.path, &[i.path.clone()], None) else {
+        let _ = writeln!(o, "   cannot open");
+        return;
+    };
+    let v = Via::new(link);
+    let _ = writeln!(o, "   via protocol: {:?}", v.protocol_version());
+    let _ = writeln!(o, "   layers: {:?}", v.layer_count());
+    let _ = writeln!(o, "   keychron firmware: {:?}", v.kc_firmware());
+    let _ = writeln!(o, "   keychron features: {:?}", v.kc_features());
+    let _ = writeln!(o, "   default layer: {:?}", v.kc_default_layer());
+    for id in 1..=4u8 {
+        let _ = writeln!(o, "   rgb matrix value {id}: {:02X?}", v.custom_get(via::CH_RGB_MATRIX, id).map(|r| [r[3], r[4], r[5]]));
+    }
+    if let Some(n) = v.layer_count() {
+        let km = v.keymap(n, 6, 21);
+        if let Some(km) = &km {
+            for l in 0..n as usize {
+                let row: Vec<String> = km[l * 126..l * 126 + 21].iter().map(|k| format!("{k:04X}")).collect();
+                let _ = writeln!(o, "   layer {l} row 0: {}", row.join(" "));
+            }
+        } else {
+            let _ = writeln!(o, "   keymap: read failed");
+        }
+    }
+    let _ = writeln!(o, "   analog version: {:02X?}", v.am(via::am::VERSION, &[]).map(|r| r[2]));
+    if let Some((cur, n, size, okmc, socd)) = v.am_profiles() {
+        let _ = writeln!(o, "   analog profiles: current {cur} of {n}, {size} bytes, okmc {okmc}, socd {socd}");
+        if let Some(raw) = v.am_profile_raw(cur, size) {
+            if let Some(p) = via::AnalogProfile::parse(&raw, okmc as usize, socd as usize) {
+                let _ = writeln!(o, "   profile {cur} '{}': global {:?}", p.name, p.global);
+                let _ = writeln!(o, "   W key (2,2): {:?}  A (3,1): {:?}", p.key(2, 2), p.key(3, 1));
+                let modes: Vec<u8> = p.keys.iter().map(|k| k.mode).collect();
+                let _ = writeln!(o, "   per-key modes: {:?}", modes);
+                let _ = writeln!(o, "   socd: {:?}", p.socd);
+            }
+        }
+    }
+    let _ = writeln!(o);
+}
+
+/// `--listen <seconds>`: log every vendor report from Logitech receivers
+/// (no writes at all).
+pub fn listen(secs: u64) -> String {
+    let mut api = { #[allow(deprecated)] HidApi::new_without_enumerate() }.unwrap();
+    let devs = hid::enumerate(&mut api);
+    let mut links = Vec::new();
+    for d in &devs {
+        if d.vid == 0x046D {
+            if let Some((_, reads)) = hidpp_paths(d) {
+                for p in reads {
+                    if let Ok(r) = api.open_path(&p) {
+                        links.push((format!("{:04X}", d.pid), r));
+                    }
+                }
+            }
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let t0 = std::time::Instant::now();
+    for (name, r) in links {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            loop {
+                if let Ok(n) = r.read_timeout(&mut buf, 1000) {
+                    if n > 0 {
+                        let _ = tx.send(format!("{:8.3}s {name} {:02X?}", t0.elapsed().as_secs_f32(), &buf[..n]));
+                    }
+                }
+            }
+        });
+    }
+    let mut o = String::new();
+    let end = t0 + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < end {
+        if let Ok(l) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            o.push_str(&l);
+            o.push('\n');
+        }
+    }
+    o
+}

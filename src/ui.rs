@@ -1,0 +1,2411 @@
+//! The window and everything behind it. Pages are rebuilt from device
+//! snapshots and the config whenever something changes; callbacks become
+//! device commands and config edits. The window is dropped entirely while
+//! Stipple sits in the tray, so a closed window costs no memory.
+
+use crate::config::{Config, Value};
+use crate::devices::{self, Cmd, Ctx, DevState, Msg, Registry};
+use crate::{drv_hidpp, keycodes, tray, updates, winsys};
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+slint::include_modules!();
+
+// ---------- constants ----------
+
+const ACCENTS: [(&str, u32, u32); 5] = [("mono", 0, 0), ("blue", 0x7AA2FF, 0x2F5BD3), ("green", 0x5BD08F, 0x17824A), ("amber", 0xF2B347, 0x9A6200), ("violet", 0xB19CFF, 0x5B3FD0)];
+const THEMES: [(&str, &str); 3] = [("dark", "Dark"), ("light", "Light"), ("system", "System")];
+const DOTS: [(&str, &str, f32); 3] = [("faint", "Faint", 0.13), ("visible", "Visible", 0.24), ("off", "Off", 0.0)];
+const LOGI_COLORS: [u32; 10] = [0xFFFFFF, 0xFF3B30, 0xFF9500, 0xFFCC00, 0x34C759, 0x00C7BE, 0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF2D55];
+/// (hue, saturation) on QMK's 0–255 scale
+const KB_COLORS: [(u8, u8); 9] = [(0, 0), (0, 255), (21, 255), (43, 255), (85, 255), (128, 255), (170, 255), (191, 255), (234, 255)];
+const EQ_PRESETS: [(&str, [i8; 10]); 4] = [
+    ("Flat", [0; 10]),
+    ("Bass", [6, 5, 4, 2, 0, 0, 0, 0, 0, 0]),
+    ("Voice", [-4, -3, -1, 0, 2, 3, 3, 2, 0, -2]),
+    ("Bright", [0, 0, 0, 0, 0, 1, 2, 3, 4, 4]),
+];
+/// QMK SOCD types offered for WASD
+const SOCD: [(u8, &str); 4] = [(0, "Off"), (3, "Last input"), (1, "Deeper press"), (6, "Neutral")];
+/// Windows shell processes that shouldn't flip profiles back and forth
+const SHELL: [&str; 6] = ["explorer.exe", "searchhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "lockapp.exe", "stipple.exe"];
+const GHUB: [&str; 4] = ["lghub.exe", "lghub_agent.exe", "lghub_system_tray.exe", "lghub_updater.exe"];
+const PAGES: [&str; 4] = ["other", "profiles", "windows", "settings"];
+
+// ---------- colors ----------
+
+fn rgb(v: u32) -> Color {
+    Color::from_rgb_u8((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+fn rgba(v: u32, a: u8) -> Color {
+    Color::from_argb_u8(a, (v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color::from_argb_u8(l(a.alpha(), b.alpha()), l(a.red(), b.red()), l(a.green(), b.green()), l(a.blue(), b.blue()))
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> Color {
+    let c = v * s;
+    let hp = h.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let f = |u: f32| ((u + m) * 255.0).round() as u8;
+    Color::from_rgb_u8(f(r), f(g), f(b))
+}
+
+fn qmk_color(h: u8, s: u8) -> Color {
+    hsv(h as f32 * 360.0 / 255.0, s as f32 / 255.0, 1.0)
+}
+
+#[derive(Clone, Copy)]
+struct Pal {
+    light: bool,
+    bg: Color,
+    surface: Color,
+    surface2: Color,
+    line: Color,
+    line2: Color,
+    text: Color,
+    text2: Color,
+    muted: Color,
+    key: Color,
+    popup: Color,
+    warn: Color,
+    accent: Color,
+    accent_fg: Color,
+}
+
+fn palette(light: bool, accent: &str) -> Pal {
+    let mut p = if light {
+        Pal {
+            light,
+            bg: rgb(0xF5F5F2),
+            surface: rgba(0, 0x0A),
+            surface2: rgba(0, 0x12),
+            line: rgba(0, 0x14),
+            line2: rgba(0, 0x2A),
+            text: rgb(0x121211),
+            text2: rgb(0x45453F),
+            muted: rgb(0x696964),
+            key: rgb(0xFFFFFF),
+            popup: rgb(0xFFFFFF),
+            warn: rgb(0x9A6200),
+            accent: rgb(0x121211),
+            accent_fg: rgb(0xF5F5F2),
+        }
+    } else {
+        Pal {
+            light,
+            bg: rgb(0x0B0B0A),
+            surface: rgba(0xFFFFFF, 0x09),
+            surface2: rgba(0xFFFFFF, 0x12),
+            line: rgba(0xFFFFFF, 0x13),
+            line2: rgba(0xFFFFFF, 0x29),
+            text: rgb(0xEDEDEA),
+            text2: rgb(0xB5B5B0),
+            muted: rgb(0x83837E),
+            key: rgb(0x161615),
+            popup: rgb(0x171716),
+            warn: rgb(0xE5A73B),
+            accent: rgb(0xEDEDEA),
+            accent_fg: rgb(0x0B0B0A),
+        }
+    };
+    if let Some(a) = ACCENTS.iter().find(|a| a.0 == accent && a.1 != 0) {
+        p.accent = rgb(if light { a.2 } else { a.1 });
+        p.accent_fg = if light { rgb(0xFFFFFF) } else { rgb(0x0B0B0A) };
+    }
+    p
+}
+
+// ---------- page description (plain Rust, turned into Slint data) ----------
+
+#[derive(Clone, Default)]
+struct Row {
+    id: String,
+    kind: i32,
+    label: String,
+    sub: String,
+    on: bool,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    unit: String,
+    decimals: i32,
+    opts: Vec<String>,
+    sel: i32,
+    mono: bool,
+    primary: bool,
+    text: String,
+    colors: Vec<Color>,
+    enabled: bool,
+}
+
+impl Row {
+    fn new(id: &str, kind: i32, label: &str, sub: &str) -> Row {
+        Row { id: id.into(), kind, label: label.into(), sub: sub.into(), sel: -1, enabled: true, ..Default::default() }
+    }
+    fn toggle(id: &str, label: &str, sub: &str, on: bool) -> Row {
+        Row { on, ..Row::new(id, 0, label, sub) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn range(id: &str, label: &str, sub: &str, value: f32, min: f32, max: f32, step: f32, decimals: i32, unit: &str) -> Row {
+        Row { value, min, max, step, decimals, unit: unit.into(), ..Row::new(id, 1, label, sub) }
+    }
+    fn seg(id: &str, label: &str, sub: &str, opts: Vec<String>, sel: i32) -> Row {
+        Row { opts, sel, ..Row::new(id, 2, label, sub) }
+    }
+    fn button(id: &str, label: &str, sub: &str, text: &str, primary: bool) -> Row {
+        Row { text: text.into(), primary, ..Row::new(id, 3, label, sub) }
+    }
+    fn text(label: &str, sub: &str, text: &str) -> Row {
+        Row { text: text.into(), ..Row::new("", 4, label, sub) }
+    }
+    fn swatches(id: &str, label: &str, sub: &str, colors: Vec<Color>, sel: i32) -> Row {
+        Row { colors, sel, ..Row::new(id, 5, label, sub) }
+    }
+    fn select(id: &str, label: &str, sub: &str, opts: Vec<String>, sel: i32) -> Row {
+        Row { opts, sel, ..Row::new(id, 7, label, sub) }
+    }
+    fn field(id: &str, label: &str, sub: &str, text: &str, placeholder: &str) -> Row {
+        Row { text: text.into(), unit: placeholder.into(), ..Row::new(id, 8, label, sub) }
+    }
+    fn note(label: &str, sub: &str) -> Row {
+        Row::new("", 9, label, sub)
+    }
+    fn mono(mut self) -> Row {
+        self.mono = true;
+        self
+    }
+    fn enabled(mut self, on: bool) -> Row {
+        self.enabled = on;
+        self
+    }
+}
+
+#[derive(Default)]
+struct Hero {
+    label: String,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    log: bool,
+    decimals: i32,
+    unit: String,
+    note: String,
+    interactive: bool,
+    dots: i32,
+    marks: Vec<f32>,
+    scale: Vec<String>,
+    modes: Vec<String>,
+    mode: i32,
+}
+
+struct Head {
+    name: String,
+    meta: Vec<String>,
+    bat: i32,
+    charging: bool,
+    status: String,
+}
+
+struct EqP {
+    bands: Vec<EqBand>,
+    max: f32,
+    curve: String,
+    fill: String,
+    preset: i32,
+    note: String,
+}
+
+struct KbP {
+    w: f32,
+    h: f32,
+    legend: bool,
+    note: String,
+    keys: Vec<KeyData>,
+}
+
+struct KmP {
+    layers: Vec<String>,
+    layer: i32,
+    from: String,
+    to: String,
+    groups: Vec<String>,
+    group: i32,
+    items: Vec<String>,
+    item: i32,
+}
+
+#[derive(Default)]
+struct Page {
+    crumb: (String, String),
+    head: Option<Head>,
+    tabs: Vec<String>,
+    tab: i32,
+    title: Option<(String, String, Vec<String>)>,
+    hero: Option<Hero>,
+    stages: Vec<String>,
+    stage: i32,
+    stage_note: String,
+    dots: Vec<LightDot>,
+    eq: Option<EqP>,
+    kb: Option<KbP>,
+    km: Option<KmP>,
+    profiles: Vec<ProfileData>,
+    sections: Vec<(String, Vec<Row>)>,
+}
+
+// ---------- UI state ----------
+
+#[derive(Default, Clone)]
+struct KbUi {
+    layer: Option<u8>,
+    sel: Vec<usize>,
+    per_key: bool,
+    group: usize,
+    km_key: Option<usize>,
+}
+
+#[derive(Default)]
+struct UiState {
+    /// "" = first device, a device key, or one of PAGES
+    view: String,
+    tabs: HashMap<String, usize>,
+    kb: HashMap<String, KbUi>,
+    editing: i32,
+    edit_name: String,
+    edit_apps: String,
+    toast: String,
+    found: Option<updates::Found>,
+    update_status: String,
+    checking: bool,
+    notified: String,
+    ghub: bool,
+    ghub_dismissed: bool,
+    warned: HashSet<String>,
+    manual_profile: String,
+    auto: bool,
+    last_fg: String,
+    balloon_view: Option<String>,
+    pending: Vec<(String, String, Value)>,
+}
+
+#[derive(Default)]
+struct Lists {
+    s: RefCell<HashMap<String, (Vec<SharedString>, ModelRc<SharedString>)>>,
+    f: RefCell<HashMap<String, (Vec<f32>, ModelRc<f32>)>>,
+    c: RefCell<HashMap<String, (Vec<Color>, ModelRc<Color>)>>,
+}
+
+/// A model per slot that is only replaced when its contents change, so Slint
+/// doesn't rebuild repeated elements on every refresh.
+fn cached<T: Clone + PartialEq + 'static>(map: &RefCell<HashMap<String, (Vec<T>, ModelRc<T>)>>, key: &str, v: Vec<T>) -> ModelRc<T> {
+    let mut m = map.borrow_mut();
+    if let Some((old, rc)) = m.get(key) {
+        if *old == v {
+            return rc.clone();
+        }
+    }
+    let rc = ModelRc::new(VecModel::from(v.clone()));
+    m.insert(key.to_string(), (v, rc.clone()));
+    rc
+}
+
+/// Update a persistent model in place.
+fn sync<T: Clone + PartialEq + 'static>(m: &VecModel<T>, v: Vec<T>) {
+    if m.row_count() != v.len() {
+        m.set_vec(v);
+        return;
+    }
+    for (i, x) in v.into_iter().enumerate() {
+        if m.row_data(i).as_ref() != Some(&x) {
+            m.set_row_data(i, x);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Models {
+    devices: Rc<VecModel<NavDev>>,
+    meta: Rc<VecModel<SharedString>>,
+    tabs: Rc<VecModel<SharedString>>,
+    actions: Rc<VecModel<SharedString>>,
+    stages: Rc<VecModel<SharedString>>,
+    dots: Rc<VecModel<LightDot>>,
+    keys: Rc<VecModel<KeyData>>,
+    profiles: Rc<VecModel<ProfileData>>,
+    sections: Rc<VecModel<SectionData>>,
+    rows: RefCell<Vec<Rc<VecModel<RowData>>>>,
+    bands: Rc<VecModel<EqBand>>,
+}
+
+struct App {
+    cfg: Arc<Mutex<Config>>,
+    reg: Arc<Registry>,
+    mgr: Sender<Msg>,
+    ui: RefCell<Option<MainWindow>>,
+    st: RefCell<UiState>,
+    m: Models,
+    lists: Lists,
+    save_timer: Timer,
+    toast_timer: Timer,
+    send_timer: Timer,
+    slow_timer: Timer,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+fn with_app(f: impl FnOnce(&Rc<App>)) {
+    let a = APP.with(|a| a.borrow().clone());
+    if let Some(a) = a {
+        f(&a);
+    }
+}
+
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Called from device threads; coalesces into one refresh on the UI thread.
+fn request_refresh() {
+    if !PENDING.swap(true, Ordering::AcqRel) {
+        let _ = slint::invoke_from_event_loop(|| {
+            PENDING.store(false, Ordering::Release);
+            with_app(|a| a.refresh());
+        });
+    }
+}
+
+macro_rules! put {
+    ($ui:expr, $get:ident, $set:ident, $v:expr) => {{
+        let v = $v;
+        if $ui.$get() != v {
+            $ui.$set(v);
+        }
+    }};
+}
+
+fn ss(s: impl AsRef<str>) -> SharedString {
+    SharedString::from(s.as_ref())
+}
+
+fn strs<S: AsRef<str>>(v: &[S]) -> Vec<String> {
+    v.iter().map(|s| s.as_ref().to_string()).collect()
+}
+
+fn fmt_num(v: f32) -> String {
+    if v >= 10000.0 && v % 1000.0 == 0.0 {
+        format!("{}k", v / 1000.0)
+    } else {
+        format!("{}", v.round() as i64)
+    }
+}
+
+fn ago(secs: u64) -> String {
+    let d = winsys::now_secs().saturating_sub(secs);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86399 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86400),
+    }
+}
+
+fn hex(c: [u8; 3]) -> String {
+    format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+fn groups() -> &'static Vec<(&'static str, Vec<(u16, String)>)> {
+    static G: OnceLock<Vec<(&'static str, Vec<(u16, String)>)>> = OnceLock::new();
+    G.get_or_init(keycodes::groups)
+}
+
+fn mode_of(it: impl Iterator<Item = u8>) -> Option<u8> {
+    let mut n = [0u32; 256];
+    for x in it {
+        n[x as usize] += 1;
+    }
+    let (i, c) = n.iter().enumerate().max_by_key(|(_, c)| **c)?;
+    (*c > 0).then_some(i as u8)
+}
+
+fn eq_paths(g: &[i8], max: f32) -> (String, String) {
+    if g.is_empty() {
+        return (String::new(), String::new());
+    }
+    let n = g.len();
+    let mut p: Vec<(f32, f32)> = vec![(0.0, 100.0 - g[0] as f32 * 70.0 / max)];
+    p.extend(g.iter().enumerate().map(|(i, &v)| ((i as f32 + 0.5) / n as f32 * 1000.0, 100.0 - v as f32 * 70.0 / max)));
+    p.push((1000.0, 100.0 - g[n - 1] as f32 * 70.0 / max));
+    let mut d = format!("M {:.1} {:.1}", p[0].0, p[0].1);
+    for i in 0..p.len() - 1 {
+        let p0 = p[i.saturating_sub(1)];
+        let (p1, p2) = (p[i], p[i + 1]);
+        let p3 = p[(i + 2).min(p.len() - 1)];
+        let c1 = (p1.0 + (p2.0 - p0.0) / 6.0, p1.1 + (p2.1 - p0.1) / 6.0);
+        let c2 = (p2.0 - (p3.0 - p1.0) / 6.0, p2.1 - (p3.1 - p1.1) / 6.0);
+        d += &format!(" C {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}", c1.0, c1.1, c2.0, c2.1, p2.0, p2.1);
+    }
+    let fill = format!("{d} L 1000 100 L 0 100 Z");
+    (d, fill)
+}
+
+fn freq_label(f: u16) -> String {
+    if f >= 1000 {
+        let k = f as f32 / 1000.0;
+        if k.fract() == 0.0 {
+            format!("{}k", k as u32)
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        f.to_string()
+    }
+}
+
+fn tabs_for(d: &DevState) -> Vec<&'static str> {
+    let mut t = Vec::new();
+    if let Some(m) = &d.mouse {
+        t.push("Sensitivity");
+        if !m.buttons.is_empty() {
+            t.push("Buttons");
+        }
+    }
+    if let Some(h) = &d.headset {
+        if h.sidetone.is_some() || h.eq.is_some() {
+            t.push("Sound");
+        }
+    }
+    if let Some(k) = &d.keyboard {
+        if k.analog.is_some() {
+            t.push("Actuation");
+        }
+        if !k.layout.is_empty() && !k.keymap.is_empty() {
+            t.push("Keymap");
+        }
+        if k.rgb.is_some() {
+            t.push("Lighting");
+        }
+    }
+    if d.light.is_some() {
+        t.push("Lighting");
+    }
+    t.push("Device");
+    t
+}
+
+/// The value a device currently runs with, for seeding the Default profile.
+fn dev_value(d: &DevState, k: &str) -> Option<Value> {
+    if let Some(m) = &d.mouse {
+        match k {
+            "dpi.stages" => return Some(Value::List(m.stages.iter().map(|&x| x as i64).collect())),
+            "dpi.stage" => return Some(Value::Int(m.stage as i64)),
+            "rate" if m.rate > 0 => return Some(Value::Int(m.rate as i64)),
+            "software" => return Some(Value::Bool(m.software)),
+            _ => {}
+        }
+        if let Some(n) = k.strip_prefix("button.").and_then(|n| n.parse::<usize>().ok()) {
+            return m.buttons.get(n.wrapping_sub(1)).map(|b| Value::Str(b.1.clone()));
+        }
+    }
+    if let Some(l) = &d.light {
+        match k {
+            "light.effect" if !l.effect.is_empty() => return Some(Value::Str(l.effect.clone())),
+            "light.color" => return Some(Value::Str(hex(l.color))),
+            "light.bright" => return Some(Value::Int(l.bright as i64)),
+            _ => {}
+        }
+    }
+    if let Some(h) = &d.headset {
+        match k {
+            "sidetone" => return h.sidetone.map(|s| Value::Int(s as i64)),
+            "eq" => return h.eq.as_ref().map(|e| Value::List(e.gains.iter().map(|&g| g as i64).collect())),
+            "eq.preset" => return h.eq.as_ref().map(|e| Value::Str(e.preset.clone())),
+            _ => {}
+        }
+    }
+    if let Some(kb) = &d.keyboard {
+        if k == "slot" {
+            return Some(Value::Int(kb.slot as i64));
+        }
+    }
+    None
+}
+
+/// Keyboard settings live on the keyboard; only the analog slot is part of a
+/// Stipple profile.
+fn in_profile(d: &DevState, k: &str) -> bool {
+    if d.protocol.starts_with("QMK") {
+        k == "slot"
+    } else {
+        true
+    }
+}
+
+fn dot_tile() -> Image {
+    let n = 14u32;
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(n, n);
+    let px = buf.make_mut_slice();
+    for y in 0..n {
+        for x in 0..n {
+            let d = ((x as f32 + 0.5 - 7.0).powi(2) + (y as f32 + 0.5 - 7.0).powi(2)).sqrt();
+            let a = (1.6 - d).clamp(0.0, 1.0);
+            px[(y * n + x) as usize] = Rgba8Pixel { r: 255, g: 255, b: 255, a: (a * 255.0) as u8 };
+        }
+    }
+    Image::from_rgba8(buf)
+}
+
+fn logo_image(c: Color) -> Image {
+    let rgba = tray::logo_rgba(64, [c.red(), c.green(), c.blue()]);
+    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 64, 64))
+}
+
+fn hwnd(ui: &MainWindow) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let h = ui.window().window_handle();
+    match h.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+        _ => None,
+    }
+}
+
+// ---------- startup ----------
+
+pub fn run(hidden: bool, view: Option<String>) {
+    // The UI backend must exist on this thread before device threads post to it.
+    if slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select().is_err() {
+        return;
+    }
+    let mut cfg = Config::load();
+    cfg.app.autostart = winsys::autostart_get();
+    let hidden = hidden || cfg.app.start_minimized;
+    let manual = cfg.app.active_profile.clone();
+    let (view, tab) = match view.as_deref().and_then(|v| v.split_once('#')) {
+        Some((v, t)) => (v.to_string(), t.parse::<usize>().ok()),
+        None => (view.unwrap_or_default(), None),
+    };
+    let cfg = Arc::new(Mutex::new(cfg));
+    let reg = Registry::new(Box::new(request_refresh));
+    let mgr = devices::start(Arc::new(Ctx { cfg: cfg.clone(), reg: reg.clone() }));
+    let tray_mgr = Mutex::new(mgr.clone());
+    tray::start(move |e| {
+        if let tray::Event::DevicesChanged = e {
+            let _ = tray_mgr.lock().unwrap().send(Msg::Rescan);
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || with_app(|a| a.tray_event(e)));
+    });
+    let app = Rc::new(App {
+        cfg,
+        reg,
+        mgr,
+        ui: RefCell::new(None),
+        st: RefCell::new(UiState { editing: -1, manual_profile: manual, view: view.clone(), ..Default::default() }),
+        m: Models::default(),
+        lists: Lists::default(),
+        save_timer: Timer::default(),
+        toast_timer: Timer::default(),
+        send_timer: Timer::default(),
+        slow_timer: Timer::default(),
+    });
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+    if let Some(t) = tab {
+        app.st.borrow_mut().tabs.insert(view, t);
+    }
+    app.apply_windows();
+    app.check_ghub();
+    if app.st.borrow().ghub {
+        tray::update(|s| s.balloon = Some(("G HUB is running".into(), "Quit G HUB so it doesn't fight Stipple over your devices.".into())));
+    }
+    // once a minute: G HUB check, daily update check
+    app.slow_timer.start(TimerMode::Repeated, Duration::from_secs(60), || {
+        with_app(|a| {
+            a.check_ghub();
+            a.maybe_check_updates();
+        })
+    });
+    Timer::single_shot(Duration::from_secs(15), || with_app(|a| a.maybe_check_updates()));
+    if hidden {
+        Timer::single_shot(Duration::from_secs(8), winsys::trim_memory);
+    } else {
+        app.show();
+    }
+    app.refresh();
+    let _ = slint::run_event_loop_until_quit();
+}
+
+impl App {
+    // ---------- window lifetime ----------
+
+    fn ui(&self) -> Option<MainWindow> {
+        self.ui.borrow().as_ref().map(|u| u.clone_strong())
+    }
+
+    fn show(self: &Rc<Self>) {
+        if let Some(ui) = self.ui() {
+            let _ = ui.show();
+            if let Some(h) = hwnd(&ui) {
+                winsys::focus(h);
+            }
+            return;
+        }
+        let Ok(ui) = MainWindow::new() else { return };
+        self.wire(&ui);
+        ui.set_devices(ModelRc::from(self.m.devices.clone()));
+        ui.set_dev_meta(ModelRc::from(self.m.meta.clone()));
+        ui.set_tabs(ModelRc::from(self.m.tabs.clone()));
+        ui.set_page_actions(ModelRc::from(self.m.actions.clone()));
+        ui.set_stages(ModelRc::from(self.m.stages.clone()));
+        ui.set_light_dots(ModelRc::from(self.m.dots.clone()));
+        ui.set_keys(ModelRc::from(self.m.keys.clone()));
+        ui.set_profiles(ModelRc::from(self.m.profiles.clone()));
+        ui.set_sections(ModelRc::from(self.m.sections.clone()));
+        ui.set_dot_tile(dot_tile());
+        *self.ui.borrow_mut() = Some(ui.clone_strong());
+        self.apply_theme();
+        self.refresh();
+        let _ = ui.show();
+        self.apply_theme();
+        if let Some(h) = hwnd(&ui) {
+            winsys::focus(h);
+        }
+    }
+
+    fn window_closed(&self) {
+        let to_tray = self.cfg.lock().map(|c| c.app.close_to_tray).unwrap_or(true);
+        if !to_tray {
+            Timer::single_shot(Duration::ZERO, || with_app(|a| a.quit()));
+            return;
+        }
+        // Drop the whole window (and its pixel buffers) once Slint is done with it.
+        Timer::single_shot(Duration::from_millis(50), || {
+            with_app(|a| {
+                let ui = a.ui.borrow_mut().take();
+                drop(ui);
+                a.st.borrow_mut().editing = -1;
+            })
+        });
+        Timer::single_shot(Duration::from_millis(600), winsys::trim_memory);
+    }
+
+    fn quit(&self) {
+        if let Ok(c) = self.cfg.lock() {
+            c.save();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = self.mgr.send(Msg::Quit(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(4));
+        tray::stop();
+        if let Some(ui) = self.ui.borrow_mut().take() {
+            let _ = ui.hide();
+        }
+        let _ = slint::quit_event_loop();
+    }
+
+    fn pal(&self) -> Pal {
+        let c = self.cfg.lock().unwrap();
+        let light = match c.app.theme.as_str() {
+            "light" => true,
+            "system" => winsys::apps_light(),
+            _ => false,
+        };
+        palette(light, &c.app.accent)
+    }
+
+    fn apply_theme(&self) {
+        let Some(ui) = self.ui() else { return };
+        let p = self.pal();
+        let t = ui.global::<Theme>();
+        t.set_bg(p.bg);
+        t.set_surface(p.surface);
+        t.set_surface2(p.surface2);
+        t.set_line(p.line);
+        t.set_line2(p.line2);
+        t.set_text(p.text);
+        t.set_text2(p.text2);
+        t.set_muted(p.muted);
+        t.set_key(p.key);
+        t.set_popup(p.popup);
+        t.set_warn(p.warn);
+        t.set_accent(p.accent);
+        t.set_accent_fg(p.accent_fg);
+        let dots = self.cfg.lock().unwrap().app.dots.clone();
+        let op = DOTS.iter().find(|d| d.0 == dots).map(|d| d.2).unwrap_or(0.075);
+        ui.set_dot_opacity(if p.light { op * 1.3 } else { op });
+        ui.set_win_icon(logo_image(p.text));
+        if let Some(h) = hwnd(&ui) {
+            winsys::dark_title(h, !p.light);
+        }
+    }
+
+    fn wire(&self, ui: &MainWindow) {
+        ui.window().on_close_requested(|| {
+            with_app(|a| a.window_closed());
+            slint::CloseRequestResponse::HideWindow
+        });
+        ui.on_nav(|id| with_app(|a| a.nav(&id)));
+        ui.on_pick_tab(|i| with_app(|a| a.pick_tab(i)));
+        ui.on_hero_set(|v| with_app(|a| a.hero_set(v)));
+        ui.on_hero_mode(|i| with_app(|a| a.hero_mode(i)));
+        ui.on_stage_pick(|i| with_app(|a| a.dev_set("dpi.stage", Value::Int(i as i64))));
+        ui.on_key_pick(|i| with_app(|a| a.key_pick(i as usize)));
+        ui.on_eq_set(|i, v| with_app(|a| a.eq_set(i as usize, v)));
+        ui.on_eq_preset(|i| with_app(|a| a.eq_preset(i as usize)));
+        ui.on_km_layer(|i| with_app(|a| a.km(|k| k.layer = Some(i as u8))));
+        ui.on_km_group(|i| with_app(|a| a.km(|k| k.group = i as usize)));
+        ui.on_km_assign(|i| with_app(|a| a.km_assign(i as usize)));
+        ui.on_row_toggle(|id| with_app(|a| a.row_toggle(&id)));
+        ui.on_row_range(|id, v| with_app(|a| a.row_range(&id, v)));
+        ui.on_row_seg(|id, i| with_app(|a| a.row_seg(&id, i as usize)));
+        ui.on_row_button(|id| with_app(|a| a.row_button(&id)));
+        ui.on_row_chip(|id, i| with_app(|a| a.row_seg(&id, i as usize)));
+        ui.on_row_swatch(|id, i| with_app(|a| a.row_swatch(&id, i as usize)));
+        ui.on_row_select(|id, i| with_app(|a| a.row_select(&id, i as usize)));
+        ui.on_row_edit(|id, t| with_app(|a| a.row_edit(&id, &t)));
+        ui.on_profile_activate(|i| with_app(|a| a.activate(i as usize, true)));
+        ui.on_profile_edit(|i| with_app(|a| a.profile_edit(i)));
+        ui.on_profile_field(|f, t| with_app(|a| a.profile_field(&f, &t)));
+        ui.on_profile_delete(|| with_app(|a| a.profile_delete()));
+        ui.on_page_action(|i| with_app(|a| a.page_action(i)));
+        ui.on_dismiss_ghub(|| {
+            with_app(|a| {
+                a.st.borrow_mut().ghub_dismissed = true;
+                a.refresh();
+            })
+        });
+    }
+
+    // ---------- background bits ----------
+
+    fn schedule_save(&self) {
+        self.save_timer.start(TimerMode::SingleShot, Duration::from_millis(800), || {
+            with_app(|a| {
+                if let Ok(c) = a.cfg.lock() {
+                    c.save();
+                }
+            })
+        });
+    }
+
+    fn toast(&self, s: impl Into<String>) {
+        self.st.borrow_mut().toast = s.into();
+        self.refresh();
+        self.toast_timer.start(TimerMode::SingleShot, Duration::from_millis(3500), || {
+            with_app(|a| {
+                a.st.borrow_mut().toast.clear();
+                a.refresh();
+            })
+        });
+    }
+
+    fn balloon(&self, title: &str, body: &str, view: Option<&str>) {
+        self.st.borrow_mut().balloon_view = view.map(String::from);
+        let (t, b) = (title.to_string(), body.to_string());
+        tray::update(move |s| s.balloon = Some((t, b)));
+    }
+
+    fn check_ghub(&self) {
+        let on = winsys::process_running(&GHUB);
+        let changed = {
+            let mut st = self.st.borrow_mut();
+            let c = st.ghub != on;
+            st.ghub = on;
+            c
+        };
+        if changed {
+            self.refresh();
+        }
+    }
+
+    fn tray_event(self: &Rc<Self>, e: tray::Event) {
+        match e {
+            tray::Event::Open => self.show(),
+            tray::Event::Quit => self.quit(),
+            tray::Event::Profile(i) => self.activate(i, true),
+            tray::Event::CheckUpdates => self.check_updates(true),
+            tray::Event::Foreground(exe) => self.foreground(exe),
+            tray::Event::BalloonClick => {
+                let v = self.st.borrow_mut().balloon_view.take();
+                self.show();
+                if let Some(v) = v {
+                    self.nav(&v);
+                }
+            }
+            tray::Event::ThemeChanged => self.apply_theme(),
+            tray::Event::DevicesChanged => {}
+        }
+    }
+
+    // ---------- profiles ----------
+
+    fn foreground(&self, exe: String) {
+        let target = {
+            let c = self.cfg.lock().unwrap();
+            let mut st = self.st.borrow_mut();
+            st.last_fg = exe.clone();
+            if !c.app.auto_switch || SHELL.contains(&exe.as_str()) {
+                return;
+            }
+            match c.profiles.iter().position(|p| p.apps.iter().any(|a| a.eq_ignore_ascii_case(&exe))) {
+                Some(i) if c.profiles[i].name != c.app.active_profile => Some((i, true)),
+                Some(_) => None,
+                None if st.auto => c.profiles.iter().position(|p| p.name == st.manual_profile).map(|i| (i, false)),
+                None => None,
+            }
+        };
+        if let Some((i, auto)) = target {
+            self.switch_profile(i, auto);
+            self.st.borrow_mut().auto = auto;
+        }
+    }
+
+    fn activate(&self, i: usize, manual: bool) {
+        if manual {
+            let mut st = self.st.borrow_mut();
+            st.auto = false;
+            if let Some(p) = self.cfg.lock().unwrap().profiles.get(i) {
+                st.manual_profile = p.name.clone();
+            }
+        }
+        self.switch_profile(i, false);
+        if manual {
+            let n = self.cfg.lock().unwrap().app.active_profile.clone();
+            self.toast(format!("Profile: {n}"));
+        }
+    }
+
+    fn switch_profile(&self, i: usize, auto: bool) {
+        let (name, toast) = {
+            let mut c = self.cfg.lock().unwrap();
+            let Some(p) = c.profiles.get(i) else { return };
+            let name = p.name.clone();
+            if c.app.active_profile == name {
+                return;
+            }
+            c.app.active_profile = name.clone();
+            for d in self.reg.snapshot() {
+                self.reg.send(&d.key, Cmd::Apply(c.device_settings(&d.key)));
+            }
+            (name, c.app.switch_toast)
+        };
+        self.apply_windows();
+        self.schedule_save();
+        if auto && toast {
+            self.balloon(&format!("Profile: {name}"), "Switched for the app in front.", Some("profiles"));
+        }
+        self.refresh();
+    }
+
+    fn apply_windows(&self) {
+        let want = self.cfg.lock().unwrap().windows_settings();
+        let cur = winsys::read_input();
+        for (k, v) in want {
+            if let Some(v) = v.int() {
+                if winsys::input_value(&cur, &k) != v {
+                    winsys::set_input(&k, v);
+                }
+            }
+        }
+    }
+
+    fn profile_edit(&self, i: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.editing == i {
+                st.editing = -1;
+            } else {
+                let c = self.cfg.lock().unwrap();
+                if let Some(p) = c.profiles.get(i as usize) {
+                    st.editing = i;
+                    st.edit_name = p.name.clone();
+                    st.edit_apps = p.apps.join("  ");
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    fn profile_field(&self, f: &str, t: &str) {
+        let i = self.st.borrow().editing;
+        if i < 0 {
+            return;
+        }
+        let i = i as usize;
+        let mut msg = None;
+        {
+            let mut c = self.cfg.lock().unwrap();
+            if i >= c.profiles.len() {
+                return;
+            }
+            match f {
+                "name" => {
+                    self.st.borrow_mut().edit_name = t.to_string();
+                    let n = t.trim();
+                    if !n.is_empty() && !c.profiles.iter().enumerate().any(|(j, p)| j != i && p.name == n) {
+                        let old = std::mem::replace(&mut c.profiles[i].name, n.to_string());
+                        if c.app.active_profile == old {
+                            c.app.active_profile = n.to_string();
+                        }
+                        let mut st = self.st.borrow_mut();
+                        if st.manual_profile == old {
+                            st.manual_profile = n.to_string();
+                        }
+                    }
+                }
+                "apps" => {
+                    self.st.borrow_mut().edit_apps = t.to_string();
+                    c.profiles[i].apps = t.split([' ', ',', ';']).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+                }
+                "app-front" => {
+                    let fg = self.st.borrow().last_fg.clone();
+                    if fg.is_empty() {
+                        msg = Some("Switch to the app once, then come back here.".to_string());
+                    } else if !c.profiles[i].apps.contains(&fg) {
+                        c.profiles[i].apps.push(fg.clone());
+                        self.st.borrow_mut().edit_apps = c.profiles[i].apps.join("  ");
+                        msg = Some(format!("Linked {fg}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.schedule_save();
+        match msg {
+            Some(m) => self.toast(m),
+            None => self.refresh(),
+        }
+    }
+
+    fn profile_delete(&self) {
+        let i = self.st.borrow().editing;
+        if i <= 0 {
+            return;
+        }
+        let was_active = {
+            let mut c = self.cfg.lock().unwrap();
+            if i as usize >= c.profiles.len() {
+                return;
+            }
+            let p = c.profiles.remove(i as usize);
+            p.name == c.app.active_profile
+        };
+        self.st.borrow_mut().editing = -1;
+        if was_active {
+            self.cfg.lock().unwrap().app.active_profile.clear();
+            self.switch_profile(0, false);
+        }
+        self.schedule_save();
+        self.refresh();
+    }
+
+    fn new_profile(&self) {
+        let i = {
+            let mut c = self.cfg.lock().unwrap();
+            let mut n = c.profiles.len();
+            let name = loop {
+                let s = format!("Profile {n}");
+                if !c.profiles.iter().any(|p| p.name == s) {
+                    break s;
+                }
+                n += 1;
+            };
+            c.profiles.push(crate::config::Profile { name, ..Default::default() });
+            c.profiles.len() - 1
+        };
+        self.schedule_save();
+        self.st.borrow_mut().editing = -1;
+        self.profile_edit(i as i32);
+    }
+
+    // ---------- navigation ----------
+
+    fn nav(&self, id: &str) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.view = id.to_string();
+            st.editing = -1;
+        }
+        if let Some(ui) = self.ui() {
+            ui.set_scroll_y(0.0);
+        }
+        self.refresh();
+    }
+
+    fn pick_tab(&self, i: i32) {
+        if let Some(d) = self.cur_dev() {
+            self.st.borrow_mut().tabs.insert(d.key.clone(), i.max(0) as usize);
+            if let Some(ui) = self.ui() {
+                ui.set_scroll_y(0.0);
+            }
+            self.refresh();
+        }
+    }
+
+    fn cur_dev(&self) -> Option<DevState> {
+        let devs = self.reg.snapshot();
+        let view = eff_view(&self.st.borrow().view, &devs);
+        devs.into_iter().find(|d| d.key == view)
+    }
+
+    fn cur_tab(&self, d: &DevState) -> &'static str {
+        let t = tabs_for(d);
+        let i = self.st.borrow().tabs.get(&d.key).copied().unwrap_or(0).min(t.len() - 1);
+        t[i]
+    }
+
+    // ---------- device settings ----------
+
+    fn dev_set(&self, k: &str, v: Value) {
+        if let Some(d) = self.cur_dev() {
+            self.set_dev(&d, k, v);
+        }
+    }
+
+    fn set_dev(&self, d: &DevState, k: &str, v: Value) {
+        if in_profile(d, k) {
+            let mut c = self.cfg.lock().unwrap();
+            if c.active().name != c.profiles[0].name && !c.profiles[0].devices.get(&d.key).is_some_and(|s| s.contains_key(k)) {
+                if let Some(cur) = dev_value(d, k) {
+                    c.profiles[0].devices.entry(d.key.clone()).or_default().insert(k.into(), cur);
+                }
+            }
+            c.active_mut().devices.entry(d.key.clone()).or_default().insert(k.into(), v.clone());
+            drop(c);
+            self.schedule_save();
+        }
+        self.reg.send(&d.key, Cmd::Set(k.into(), v));
+    }
+
+    /// Analog writes reread the whole profile, so coalesce slider drags.
+    fn set_dev_later(&self, d: &DevState, k: &str, v: Value) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.pending.retain(|p| !(p.0 == d.key && p.1 == k));
+            st.pending.push((d.key.clone(), k.to_string(), v));
+        }
+        self.send_timer.start(TimerMode::SingleShot, Duration::from_millis(90), || {
+            with_app(|a| {
+                let p = std::mem::take(&mut a.st.borrow_mut().pending);
+                for (key, k, v) in p {
+                    a.reg.send(&key, Cmd::Set(k, v));
+                }
+            })
+        });
+    }
+
+    fn hero_set(&self, v: f32) {
+        let Some(d) = self.cur_dev() else { return };
+        match self.cur_tab(&d) {
+            "Sensitivity" => {
+                if let Some(m) = &d.mouse {
+                    let mut s = m.stages.clone();
+                    let step = m.step.max(1) as f32;
+                    if let Some(x) = s.get_mut(m.stage) {
+                        *x = ((v / step).round() * step).clamp(m.min.max(1) as f32, m.max as f32) as u16;
+                    }
+                    self.set_dev(&d, "dpi.stages", Value::List(s.iter().map(|&x| x as i64).collect()));
+                }
+            }
+            "Sound" => self.set_dev(&d, "sidetone", Value::Int(v.round() as i64)),
+            "Lighting" => {
+                if d.keyboard.is_some() {
+                    self.set_dev(&d, "rgb.bright", Value::Int((v * 2.55).round() as i64));
+                } else {
+                    self.set_dev(&d, "light.bright", Value::Int(v.round() as i64));
+                }
+            }
+            "Actuation" => {
+                let act = (v * 10.0).round() as i64;
+                let ku = self.st.borrow().kb.get(&d.key).cloned().unwrap_or_default();
+                if !ku.per_key {
+                    self.set_dev_later(&d, "act.all", Value::Int(act));
+                } else if let Some(kb) = &d.keyboard {
+                    let mut l = vec![act];
+                    for &i in &ku.sel {
+                        if let Some(k) = kb.layout.get(i) {
+                            l.extend([k.row as i64, k.col as i64]);
+                        }
+                    }
+                    if l.len() > 1 {
+                        self.set_dev_later(&d, "act.keys", Value::List(l));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hero_mode(&self, i: i32) {
+        let Some(d) = self.cur_dev() else { return };
+        self.st.borrow_mut().kb.entry(d.key.clone()).or_default().per_key = i == 1;
+        self.refresh();
+    }
+
+    fn key_pick(&self, i: usize) {
+        let Some(d) = self.cur_dev() else { return };
+        let tab = self.cur_tab(&d);
+        {
+            let mut st = self.st.borrow_mut();
+            let ku = st.kb.entry(d.key.clone()).or_default();
+            if tab == "Actuation" {
+                if !ku.per_key {
+                    ku.per_key = true;
+                    ku.sel = vec![i];
+                } else if let Some(p) = ku.sel.iter().position(|&x| x == i) {
+                    ku.sel.remove(p);
+                } else {
+                    ku.sel.push(i);
+                }
+            } else {
+                ku.km_key = if ku.km_key == Some(i) { None } else { Some(i) };
+            }
+        }
+        self.refresh();
+    }
+
+    fn km(&self, f: impl FnOnce(&mut KbUi)) {
+        let Some(d) = self.cur_dev() else { return };
+        f(self.st.borrow_mut().kb.entry(d.key.clone()).or_default());
+        self.refresh();
+    }
+
+    fn km_assign(&self, i: usize) {
+        let Some(d) = self.cur_dev() else { return };
+        let Some(kb) = &d.keyboard else { return };
+        let ku = self.st.borrow().kb.get(&d.key).cloned().unwrap_or_default();
+        let Some(k) = ku.km_key.and_then(|k| kb.layout.get(k)) else {
+            self.toast("Pick a key on the board first.");
+            return;
+        };
+        let layer = ku.layer.unwrap_or(kb.default_layer);
+        let Some((_, items)) = groups().get(ku.group) else { return };
+        let Some((kc, _)) = items.get(i) else { return };
+        self.set_dev(&d, "km", Value::List(vec![layer as i64, k.row as i64, k.col as i64, *kc as i64]));
+    }
+
+    fn eq_set(&self, i: usize, v: f32) {
+        let Some(d) = self.cur_dev() else { return };
+        let Some(eq) = d.headset.as_ref().and_then(|h| h.eq.as_ref()) else { return };
+        let mut g: Vec<i64> = eq.gains.iter().map(|&x| x as i64).collect();
+        if let Some(x) = g.get_mut(i) {
+            *x = v.round() as i64;
+        }
+        self.set_dev(&d, "eq", Value::List(g));
+        self.set_dev(&d, "eq.preset", Value::Str("Custom".into()));
+    }
+
+    fn eq_preset(&self, i: usize) {
+        let Some(d) = self.cur_dev() else { return };
+        let Some(eq) = d.headset.as_ref().and_then(|h| h.eq.as_ref()) else { return };
+        let Some((name, p)) = EQ_PRESETS.get(i) else { return };
+        let n = eq.gains.len();
+        let g: Vec<i64> = (0..n).map(|b| (p[(b * 10 / n.max(1)).min(9)] as i64).clamp(eq.min as i64, eq.max as i64)).collect();
+        self.set_dev(&d, "eq", Value::List(g));
+        self.set_dev(&d, "eq.preset", Value::Str(name.to_string()));
+    }
+
+    // ---------- rows ----------
+
+    fn app_set(&self, f: impl FnOnce(&mut crate::config::App)) {
+        f(&mut self.cfg.lock().unwrap().app);
+        self.schedule_save();
+        self.refresh();
+    }
+
+    fn set_win(&self, key: &str, v: i64) {
+        let cur = winsys::read_input();
+        {
+            let mut c = self.cfg.lock().unwrap();
+            if c.active().name != c.profiles[0].name && !c.profiles[0].windows.contains_key(key) {
+                c.profiles[0].windows.insert(key.into(), Value::Int(winsys::input_value(&cur, key)));
+            }
+            c.active_mut().windows.insert(key.into(), Value::Int(v));
+        }
+        winsys::set_input(key, v);
+        self.schedule_save();
+        self.refresh();
+    }
+
+    fn row_toggle(&self, id: &str) {
+        if let Some(k) = id.strip_prefix("win.") {
+            let cur = winsys::input_value(&winsys::read_input(), k);
+            return self.set_win(k, (cur == 0) as i64);
+        }
+        match id {
+            "autostart" => {
+                let on = !winsys::autostart_get();
+                winsys::autostart_set(on);
+                self.app_set(|a| a.autostart = on);
+            }
+            "start_minimized" => self.app_set(|a| a.start_minimized = !a.start_minimized),
+            "close_to_tray" => self.app_set(|a| a.close_to_tray = !a.close_to_tray),
+            "auto_switch" => self.app_set(|a| a.auto_switch = !a.auto_switch),
+            "switch_toast" => self.app_set(|a| a.switch_toast = !a.switch_toast),
+            "ghub_warning" => self.app_set(|a| a.ghub_warning = !a.ghub_warning),
+            "check_updates" => self.app_set(|a| a.check_updates = !a.check_updates),
+            "hidpp" | "via" => {
+                self.app_set(|a| if id == "hidpp" { a.hidpp = !a.hidpp } else { a.via = !a.via });
+                let _ = self.mgr.send(Msg::Reload);
+            }
+            "software_mode" => {
+                self.app_set(|a| a.software_mode = !a.software_mode);
+                self.reg.broadcast(|_| Some(Cmd::Apply(Default::default())));
+            }
+            "rt" => {
+                if let Some(d) = self.cur_dev() {
+                    let on = d.keyboard.as_ref().and_then(|k| k.analog.as_ref()).map(|p| rt_on(&d, p)).unwrap_or(false);
+                    self.set_dev(&d, "rt", Value::Bool(!on));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn row_range(&self, id: &str, v: f32) {
+        if let Some(k) = id.strip_prefix("win.") {
+            return self.set_win(k, v.round() as i64);
+        }
+        match id {
+            "low_battery" => self.app_set(|a| a.low_battery = v.round() as i64),
+            "rt.press" | "rt.release" => {
+                if let Some(d) = self.cur_dev() {
+                    self.set_dev_later(&d, id, Value::Int((v * 10.0).round() as i64));
+                }
+            }
+            "rgb.speed" => self.dev_set(id, Value::Int((v * 2.55).round() as i64)),
+            _ => {}
+        }
+    }
+
+    fn row_seg(&self, id: &str, i: usize) {
+        if id == "win.rep_delay" {
+            return self.set_win("rep_delay", i as i64);
+        }
+        match id {
+            "theme" => {
+                self.app_set(|a| a.theme = THEMES.get(i).map(|t| t.0).unwrap_or("dark").into());
+                self.apply_theme();
+                return;
+            }
+            "dots" => {
+                self.app_set(|a| a.dots = DOTS.get(i).map(|t| t.0).unwrap_or("faint").into());
+                self.apply_theme();
+                return;
+            }
+            _ => {}
+        }
+        let Some(d) = self.cur_dev() else { return };
+        match id {
+            "rate" => {
+                if let Some(&r) = d.mouse.as_ref().and_then(|m| m.rates.get(i)) {
+                    self.set_dev(&d, "rate", Value::Int(r as i64));
+                }
+            }
+            "dpi.count" => {
+                if let Some(m) = &d.mouse {
+                    let n = i + 1;
+                    let mut s = m.stages.clone();
+                    let step = m.step.max(1);
+                    while s.len() < n {
+                        let last = *s.last().unwrap_or(&400);
+                        s.push(((last as u32 * 2).min(m.max as u32) as u16 / step) * step);
+                    }
+                    s.truncate(n);
+                    self.set_dev(&d, "dpi.stages", Value::List(s.iter().map(|&x| x as i64).collect()));
+                    if m.stage >= n {
+                        self.set_dev(&d, "dpi.stage", Value::Int(n as i64 - 1));
+                    }
+                }
+            }
+            "software" => self.set_dev(&d, "software", Value::Bool(i == 0)),
+            "light.effect" => {
+                if let Some(e) = d.light.as_ref().and_then(|l| l.effects.get(i)) {
+                    self.set_dev(&d, "light.effect", Value::Str(e.clone()));
+                }
+            }
+            "socd" => {
+                if let Some((t, _)) = SOCD.get(i) {
+                    self.set_dev(&d, "socd", Value::Int(*t as i64));
+                }
+            }
+            "slot" => self.set_dev(&d, "slot", Value::Int(i as i64)),
+            _ => {}
+        }
+    }
+
+    fn row_swatch(&self, id: &str, i: usize) {
+        match id {
+            "accent" => {
+                self.app_set(|a| a.accent = ACCENTS.get(i).map(|x| x.0).unwrap_or("mono").into());
+                self.apply_theme();
+            }
+            "light.color" => {
+                if let Some(c) = LOGI_COLORS.get(i) {
+                    self.dev_set("light.color", Value::Str(format!("{c:06X}")));
+                    // picking a color on "Off" means the user wants light
+                    if let Some(d) = self.cur_dev() {
+                        if d.light.as_ref().is_some_and(|l| l.effect.is_empty() || l.effect == "Off") {
+                            self.set_dev(&d, "light.effect", Value::Str("Static".into()));
+                        }
+                    }
+                }
+            }
+            "rgb.color" => {
+                if let Some(&(h, s)) = KB_COLORS.get(i) {
+                    self.dev_set("rgb.hue", Value::Int(h as i64));
+                    self.dev_set("rgb.sat", Value::Int(s as i64));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn row_select(&self, id: &str, i: usize) {
+        if id.starts_with("button.") {
+            if let Some(a) = drv_hidpp::BUTTON_ACTIONS.get(i) {
+                self.dev_set(id, Value::Str(a.to_string()));
+            }
+        } else if id == "rgb.effect" {
+            self.dev_set(id, Value::Int(i as i64));
+        }
+    }
+
+    fn row_edit(&self, id: &str, t: &str) {
+        if id == "update_url" {
+            let t = t.trim().to_string();
+            self.cfg.lock().unwrap().app.update_url = t;
+            self.schedule_save();
+        }
+    }
+
+    fn row_button(self: &Rc<Self>, id: &str) {
+        match id {
+            "upd.check" => self.check_updates(true),
+            "upd.app" => {
+                let url = self.st.borrow().found.as_ref().and_then(|f| f.app.as_ref()).map(|a| a.url.clone());
+                if let Some(u) = url.filter(|u| u.starts_with("https://")) {
+                    winsys::open(&u);
+                }
+            }
+            "open.config" => {
+                let _ = std::fs::create_dir_all(crate::config::dir());
+                winsys::open(&crate::config::dir().display().to_string());
+            }
+            "fw.open" => {
+                if let Some(u) = self.cur_dev().and_then(|d| d.desc.as_ref().and_then(|x| x.firmware.clone())) {
+                    if u.starts_with("https://") {
+                        winsys::open(&u);
+                    }
+                }
+            }
+            _ => {
+                if let Some(i) = id.strip_prefix("upd.drv.").and_then(|n| n.parse::<usize>().ok()) {
+                    self.install_driver(i);
+                } else if let Some(i) = id.strip_prefix("upd.fw.").and_then(|n| n.parse::<usize>().ok()) {
+                    let url = self.st.borrow().found.as_ref().and_then(|f| f.firmware.get(i)).map(|f| f.2.url.clone());
+                    if let Some(u) = url.filter(|u| u.starts_with("https://")) {
+                        winsys::open(&u);
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_action(&self, i: i32) {
+        let view = self.st.borrow().view.clone();
+        match (view.as_str(), i) {
+            ("profiles", 0) => self.new_profile(),
+            ("windows", 0) => winsys::open("ms-settings:mousetouchpad"),
+            _ => {}
+        }
+    }
+
+    // ---------- updates ----------
+
+    fn maybe_check_updates(&self) {
+        let due = {
+            let c = self.cfg.lock().unwrap();
+            c.app.check_updates && winsys::now_secs().saturating_sub(c.app.last_update_check) > 86_400
+        };
+        if due {
+            self.check_updates(false);
+        }
+    }
+
+    fn check_updates(&self, manual: bool) {
+        let url = updates::source(&self.cfg.lock().unwrap().app.update_url).to_string();
+        {
+            let mut st = self.st.borrow_mut();
+            if st.checking {
+                return;
+            }
+            st.checking = true;
+        }
+        // every connected device: firmware checks, and device files for hardware without one
+        let mut devices: Vec<(String, String, String)> = self.reg.snapshot().iter().map(|d| (format!("{:04X}:{:04X}", d.vid, d.pid), d.name.clone(), d.firmware.clone())).collect();
+        devices.extend(self.reg.plain.lock().unwrap().iter().map(|p| (format!("{:04X}:{:04X}", p.vid, p.pid), p.name.clone(), String::new())));
+        std::thread::Builder::new()
+            .name("updates".into())
+            .spawn(move || {
+                let r = updates::check(&url, &devices);
+                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.updates_done(r, manual)));
+            })
+            .ok();
+        self.refresh();
+    }
+
+    fn show_settings_or_toast(&self, msg: &str) {
+        if self.ui.borrow().is_some() {
+            self.toast(msg);
+        } else {
+            self.balloon("Stipple", msg, Some("settings"));
+        }
+    }
+
+    fn updates_done(&self, r: Result<updates::Found, String>, manual: bool) {
+        self.st.borrow_mut().checking = false;
+        match r {
+            Ok(f) => {
+                self.cfg.lock().unwrap().app.last_update_check = winsys::now_secs();
+                self.schedule_save();
+                let mut lines = Vec::new();
+                if let Some(a) = &f.app {
+                    lines.push(format!("Stipple {}", a.version));
+                }
+                for (d, name, _) in &f.drivers {
+                    lines.push(format!("{name} driver v{}", d.version));
+                }
+                for (name, _, fw) in &f.firmware {
+                    lines.push(format!("{name} firmware {}", fw.version));
+                }
+                let sig = lines.join("|");
+                let n = f.count();
+                let new = {
+                    let mut st = self.st.borrow_mut();
+                    st.update_status = if n == 0 { "Up to date".into() } else { format!("{n} update{} available", if n == 1 { "" } else { "s" }) };
+                    st.found = Some(f);
+                    let new = n > 0 && st.notified != sig;
+                    if new {
+                        st.notified = sig;
+                    }
+                    new
+                };
+                if new {
+                    let title = if n == 1 { "Update available".to_string() } else { format!("{n} updates available") };
+                    self.balloon(&title, &lines.join("\n"), Some("settings"));
+                } else if manual && n == 0 {
+                    self.show_settings_or_toast("Everything is up to date.");
+                }
+            }
+            Err(e) => {
+                self.st.borrow_mut().update_status = e.clone();
+                if manual {
+                    self.show_settings_or_toast(&e);
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    fn install_driver(&self, i: usize) {
+        let Some((d, name, _)) = self.st.borrow().found.as_ref().and_then(|f| f.drivers.get(i).cloned()) else { return };
+        self.toast(format!("Installing {name} driver…"));
+        std::thread::Builder::new()
+            .name("install".into())
+            .spawn(move || {
+                let r = updates::install(&d);
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|a| {
+                        match r {
+                            Ok(()) => {
+                                {
+                                    let mut st = a.st.borrow_mut();
+                                    let n = st.found.as_mut().map(|f| {
+                                        f.drivers.retain(|x| x.0.id != d.id);
+                                        f.count()
+                                    });
+                                    if let Some(n) = n {
+                                        st.update_status = if n == 0 { "Up to date".into() } else { format!("{n} update{} available", if n == 1 { "" } else { "s" }) };
+                                    }
+                                }
+                                let _ = a.mgr.send(Msg::Reload);
+                                a.toast(format!("{name} driver v{} installed", d.version));
+                            }
+                            Err(e) => a.toast(e),
+                        }
+                    })
+                });
+            })
+            .ok();
+    }
+
+    // ---------- refresh ----------
+
+    fn refresh(&self) {
+        let devs = self.reg.snapshot();
+        if self.reg.dirty.swap(false, Ordering::Relaxed) {
+            self.schedule_save();
+        }
+        self.alerts(&devs);
+        self.tray_state(&devs);
+        let Some(ui) = self.ui() else { return };
+        let page = self.build(&devs);
+        self.render(&ui, &devs, page);
+    }
+
+    fn alerts(&self, devs: &[DevState]) {
+        let low = self.cfg.lock().unwrap().app.low_battery.clamp(0, 100) as u8;
+        let mut fire = Vec::new();
+        {
+            let mut st = self.st.borrow_mut();
+            for d in devs {
+                let Some(b) = d.battery else { continue };
+                if b.charging || b.pct > low.saturating_add(3) {
+                    st.warned.remove(&d.key);
+                } else if d.online && b.pct <= low && st.warned.insert(d.key.clone()) {
+                    fire.push((d.name.clone(), b.pct, d.key.clone()));
+                }
+            }
+        }
+        for (name, pct, key) in fire {
+            self.balloon(&format!("{name} battery low"), &format!("{pct} % left."), Some(&key));
+        }
+    }
+
+    fn tray_state(&self, devs: &[DevState]) {
+        let c = self.cfg.lock().unwrap();
+        let profiles: Vec<String> = c.profiles.iter().map(|p| p.name.clone()).collect();
+        let active = c.profiles.iter().position(|p| p.name == c.app.active_profile).unwrap_or(0);
+        drop(c);
+        let mut tip = String::from("Stipple");
+        let mut lines = Vec::new();
+        for d in devs {
+            match (d.battery, d.online) {
+                (Some(b), true) => {
+                    tip += &format!("\n{}  {} %{}", d.name, b.pct, if b.charging { " ⚡" } else { "" });
+                    lines.push(format!("{}   {} %{}", d.name, b.pct, if b.charging { ", charging" } else { "" }));
+                }
+                (_, false) => lines.push(format!("{}   offline", d.name)),
+                _ => {}
+            }
+        }
+        tray::update(move |s| {
+            s.tip = tip;
+            s.lines = lines;
+            s.profiles = profiles;
+            s.active = active;
+            s.hotkeys = true;
+        });
+    }
+
+    fn build(&self, devs: &[DevState]) -> Page {
+        let mut st = self.st.borrow_mut();
+        let mut p = Page::default();
+        let view = eff_view(&st.view, devs);
+        match view.as_str() {
+            "other" => self.page_other(&mut p),
+            "profiles" => self.page_profiles(&mut st, devs, &mut p),
+            "windows" => self.page_windows(&mut p),
+            "settings" => self.page_settings(&st, &mut p),
+            "" if devs.is_empty() => {
+                p.crumb = ("Stipple".into(), "Devices".into());
+                p.title = Some(("Devices".into(), "Looking for devices… Stipple talks to Logitech (HID++) devices and VIA keyboards directly. Everything else is listed under Other devices.".into(), vec![]));
+            }
+            _ => {
+                let d = devs.iter().find(|d| d.key == view).unwrap_or(&devs[0]);
+                self.page_device(&mut st, d, &mut p);
+            }
+        }
+        p
+    }
+
+    fn render(&self, ui: &MainWindow, devs: &[DevState], p: Page) {
+        let pal = self.pal();
+        let (st_view, badge, ghub, editing, edit_name, edit_apps, toast) = {
+            let st = self.st.borrow();
+            let c = self.cfg.lock().unwrap();
+            let view = eff_view(&st.view, devs);
+            (view, st.found.as_ref().is_some_and(|f| f.count() > 0), st.ghub && !st.ghub_dismissed && c.app.ghub_warning, st.editing, st.edit_name.clone(), st.edit_apps.clone(), st.toast.clone())
+        };
+        let profile = self.cfg.lock().unwrap().app.active_profile.clone();
+        sync(
+            &self.m.devices,
+            devs.iter()
+                .map(|d| NavDev {
+                    id: ss(&d.key),
+                    name: ss(&d.name),
+                    link: ss(&d.link),
+                    bat: d.battery.map(|b| b.pct as i32).filter(|_| d.online).unwrap_or(-1),
+                    charging: d.battery.is_some_and(|b| b.charging),
+                    online: d.online,
+                })
+                .collect(),
+        );
+        put!(ui, get_view, set_view, ss(&st_view));
+        put!(ui, get_settings_badge, set_settings_badge, badge);
+        put!(ui, get_show_ghub, set_show_ghub, ghub);
+        put!(ui, get_profile_name, set_profile_name, ss(&profile));
+        put!(ui, get_crumb_a, set_crumb_a, ss(&p.crumb.0));
+        put!(ui, get_crumb_b, set_crumb_b, ss(&p.crumb.1));
+        put!(ui, get_toast, set_toast, ss(&toast));
+
+        // header
+        put!(ui, get_is_device, set_is_device, p.head.is_some());
+        if let Some(h) = &p.head {
+            put!(ui, get_dev_name, set_dev_name, ss(&h.name));
+            sync(&self.m.meta, h.meta.iter().map(ss).collect());
+            put!(ui, get_dev_bat, set_dev_bat, h.bat);
+            put!(ui, get_dev_charging, set_dev_charging, h.charging);
+            put!(ui, get_dev_status, set_dev_status, ss(&h.status));
+        }
+        sync(&self.m.tabs, p.tabs.iter().map(ss).collect());
+        put!(ui, get_tab, set_tab, p.tab);
+        put!(ui, get_is_page, set_is_page, p.title.is_some());
+        if let Some((t, s, a)) = &p.title {
+            put!(ui, get_page_title, set_page_title, ss(t));
+            put!(ui, get_page_sub, set_page_sub, ss(s));
+            sync(&self.m.actions, a.iter().map(ss).collect());
+        } else {
+            sync(&self.m.actions, vec![]);
+        }
+
+        // hero
+        let hero = match p.hero {
+            Some(h) => HeroData {
+                show: true,
+                label: ss(&h.label),
+                value: h.value,
+                min: h.min,
+                max: h.max,
+                step: h.step,
+                log: h.log,
+                decimals: h.decimals,
+                unit: ss(&h.unit),
+                note: ss(&h.note),
+                interactive: h.interactive,
+                dots: h.dots,
+                marks: cached(&self.lists.f, "hero.marks", h.marks),
+                scale: cached(&self.lists.s, "hero.scale", h.scale.iter().map(ss).collect()),
+                modes: cached(&self.lists.s, "hero.modes", h.modes.iter().map(ss).collect()),
+                mode: h.mode,
+                warn: false,
+                text: SharedString::new(),
+            },
+            None => HeroData::default(),
+        };
+        put!(ui, get_hero, set_hero, hero);
+        sync(&self.m.stages, p.stages.iter().map(ss).collect());
+        put!(ui, get_stage, set_stage, p.stage);
+        put!(ui, get_stage_note, set_stage_note, ss(&p.stage_note));
+        sync(&self.m.dots, p.dots);
+
+        // equalizer
+        let eq = match p.eq {
+            Some(e) => {
+                sync(&self.m.bands, e.bands);
+                EqData {
+                    show: true,
+                    bands: ModelRc::from(self.m.bands.clone()),
+                    max: e.max,
+                    curve: ss(&e.curve),
+                    fill: ss(&e.fill),
+                    presets: cached(&self.lists.s, "eq.presets", EQ_PRESETS.iter().map(|p| ss(p.0)).chain([ss("Custom")]).collect()),
+                    preset: e.preset,
+                    note: ss(&e.note),
+                }
+            }
+            None => EqData::default(),
+        };
+        put!(ui, get_eq, set_eq, eq);
+
+        // keyboard
+        let kb = match p.kb {
+            Some(k) => {
+                sync(&self.m.keys, k.keys);
+                let legend: Vec<Color> = (0..6).map(|i| heat(&pal, 39 - i * 7).0).collect();
+                KbData { show: true, w: k.w, h: k.h, legend: k.legend, legend_colors: cached(&self.lists.c, "kb.legend", legend), note: ss(&k.note) }
+            }
+            None => {
+                sync(&self.m.keys, vec![]);
+                KbData::default()
+            }
+        };
+        put!(ui, get_kb, set_kb, kb);
+        let km = match p.km {
+            Some(k) => KeymapData {
+                show: true,
+                layers: cached(&self.lists.s, "km.layers", k.layers.iter().map(ss).collect()),
+                layer: k.layer,
+                from: ss(&k.from),
+                to: ss(&k.to),
+                groups: cached(&self.lists.s, "km.groups", k.groups.iter().map(ss).collect()),
+                group: k.group,
+                items: cached(&self.lists.s, "km.items", k.items.iter().map(ss).collect()),
+                item: k.item,
+            },
+            None => KeymapData::default(),
+        };
+        put!(ui, get_km, set_km, km);
+
+        // profiles
+        sync(&self.m.profiles, p.profiles);
+        put!(ui, get_editing, set_editing, editing);
+        put!(ui, get_edit_name, set_edit_name, ss(&edit_name));
+        put!(ui, get_edit_apps, set_edit_apps, ss(&edit_apps));
+
+        // sections
+        let secs: Vec<SectionData> = p
+            .sections
+            .into_iter()
+            .enumerate()
+            .map(|(i, (title, rows))| {
+                let rows: Vec<RowData> = rows.into_iter().map(|r| self.row_data(r)).collect();
+                let mut cache = self.m.rows.borrow_mut();
+                while cache.len() <= i {
+                    cache.push(Rc::new(VecModel::default()));
+                }
+                sync(&cache[i], rows);
+                SectionData { title: ss(&title), rows: ModelRc::from(cache[i].clone()) }
+            })
+            .collect();
+        sync(&self.m.sections, secs);
+    }
+
+    fn row_data(&self, r: Row) -> RowData {
+        RowData {
+            opts: cached(&self.lists.s, &format!("row:{}:opts", r.id), r.opts.iter().map(ss).collect()),
+            colors: cached(&self.lists.c, &format!("row:{}:colors", r.id), r.colors),
+            id: ss(&r.id),
+            kind: r.kind,
+            label: ss(&r.label),
+            sub: ss(&r.sub),
+            on: r.on,
+            value: r.value,
+            min: r.min,
+            max: r.max,
+            step: r.step,
+            unit: ss(&r.unit),
+            decimals: r.decimals,
+            sel: r.sel,
+            mono: r.mono,
+            primary: r.primary,
+            text: ss(&r.text),
+            enabled: r.enabled,
+        }
+    }
+
+    // ---------- pages ----------
+
+    fn page_device(&self, st: &mut UiState, d: &DevState, p: &mut Page) {
+        let pal = self.pal();
+        p.crumb = ("Devices".into(), d.name.clone());
+        let mut status = d.status.clone();
+        if !d.online && status.is_empty() {
+            status = "Offline".into();
+        }
+        p.head = Some(Head {
+            name: d.name.clone(),
+            meta: d.meta.clone(),
+            bat: d.battery.filter(|_| d.online).map(|b| b.pct as i32).unwrap_or(-1),
+            charging: d.battery.is_some_and(|b| b.charging),
+            status,
+        });
+        let tabs = tabs_for(d);
+        let ti = st.tabs.get(&d.key).copied().unwrap_or(0).min(tabs.len() - 1);
+        p.tabs = strs(&tabs);
+        p.tab = ti as i32;
+        match tabs[ti] {
+            "Sensitivity" => self.tab_sensitivity(d, p),
+            "Buttons" => self.tab_buttons(d, p),
+            "Sound" => self.tab_sound(d, p),
+            "Actuation" => self.tab_actuation(st, d, p, &pal),
+            "Keymap" => self.tab_keymap(st, d, p, &pal),
+            "Lighting" => self.tab_lighting(d, p),
+            _ => self.tab_device(st, d, p),
+        }
+    }
+
+    fn tab_sensitivity(&self, d: &DevState, p: &mut Page) {
+        let Some(m) = &d.mouse else { return };
+        let lo = m.min.max(50) as f32;
+        let hi = (m.max as f32).max(lo + 1.0);
+        let cur = m.stages.get(m.stage).copied().unwrap_or(800) as f32;
+        let step = m.step.max(1) as f32;
+        let frac = |v: f32| ((v.max(lo) / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
+        let live = m.software && d.online;
+        p.hero = Some(Hero {
+            label: "Sensitivity".into(),
+            value: cur,
+            min: lo,
+            max: hi,
+            step,
+            log: true,
+            decimals: 0,
+            unit: "dpi".into(),
+            note: if live { format!("Stage {} of {}", m.stage + 1, m.stages.len()) } else if !d.online { "Offline".into() } else { "Onboard profile in charge".into() },
+            interactive: live,
+            dots: 48,
+            marks: m.stages.iter().map(|&s| frac(s as f32)).collect(),
+            scale: (0..5).map(|i| fmt_num(((lo * (hi / lo).powf(i as f32 / 4.0)) / step).round() * step)).collect(),
+            ..Default::default()
+        });
+        p.stages = m.stages.iter().map(|s| s.to_string()).collect();
+        p.stage = m.stage as i32;
+        let dpi_btn = m.buttons.iter().any(|b| b.1.starts_with("DPI"));
+        p.stage_note = if dpi_btn { "The DPI button cycles through these.".into() } else { String::new() };
+        let mut rows = vec![Row::seg("dpi.count", "Stages", "How many steps the DPI button goes through.", (1..=5).map(|n| n.to_string()).collect(), m.stages.len() as i32 - 1).mono()];
+        if !m.rates.is_empty() {
+            let sel = m.rates.iter().position(|&r| r == m.rate).map(|i| i as i32).unwrap_or(-1);
+            rows.push(Row::seg("rate", "Polling rate", "How often the mouse reports. 1000 Hz is the smoothest; lower saves battery.", m.rates.iter().map(|r| format!("{r} Hz")).collect(), sel).mono());
+        }
+        let sub = if m.software {
+            "Stipple sets DPI, polling and buttons while it runs. When it quits, the mouse goes back to its onboard profile.".to_string()
+        } else {
+            format!("The mouse uses the profile saved on it{}. Settings here wait until Stipple is in control.", m.onboard.as_ref().map(|o| format!(": {o}")).unwrap_or_default())
+        };
+        rows.push(Row::seg("software", "In control", &sub, vec!["Stipple".into(), "Onboard memory".into()], if m.software { 0 } else { 1 }));
+        p.sections.push((String::new(), rows));
+    }
+
+    fn tab_buttons(&self, d: &DevState, p: &mut Page) {
+        let Some(m) = &d.mouse else { return };
+        let actions: Vec<String> = strs(&drv_hidpp::BUTTON_ACTIONS);
+        let mut rows = Vec::new();
+        for (i, (name, action)) in m.buttons.iter().enumerate() {
+            if i < 2 {
+                rows.push(Row::text(name, "", "Click"));
+            } else {
+                let sel = drv_hidpp::BUTTON_ACTIONS.iter().position(|a| a == action).map(|x| x as i32).unwrap_or(0);
+                rows.push(Row::select(&format!("button.{}", i + 1), name, "", actions.clone(), sel).enabled(m.software));
+            }
+        }
+        rows.push(Row::note(
+            "",
+            if m.software {
+                "Remapped buttons are handled by Stipple while it runs. Quit it and every button does what the onboard profile says."
+            } else {
+                "Switch Sensitivity › In control to Stipple to remap buttons."
+            },
+        ));
+        p.sections.push((String::new(), rows));
+    }
+
+    fn tab_sound(&self, d: &DevState, p: &mut Page) {
+        let Some(h) = &d.headset else { return };
+        if let Some(s) = h.sidetone {
+            p.hero = Some(Hero {
+                label: "Sidetone".into(),
+                value: s as f32,
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                decimals: 0,
+                unit: "%".into(),
+                note: "How much of your own voice you hear".into(),
+                interactive: d.online,
+                dots: 41,
+                scale: strs(&["0", "25", "50", "75", "100"]),
+                ..Default::default()
+            });
+        }
+        if let Some(eq) = &h.eq {
+            let max = eq.max.max(1) as f32;
+            let (curve, fill) = eq_paths(&eq.gains, max);
+            let preset = EQ_PRESETS
+                .iter()
+                .position(|p| p.0 == eq.preset)
+                .or_else(|| EQ_PRESETS.iter().position(|(_, g)| (0..eq.gains.len()).all(|b| g[(b * 10 / eq.gains.len()).min(9)].clamp(eq.min, eq.max) == eq.gains[b])))
+                .unwrap_or(EQ_PRESETS.len());
+            p.eq = Some(EqP {
+                bands: eq.freqs.iter().zip(&eq.gains).map(|(f, g)| EqBand { label: ss(freq_label(*f)), gain: *g as f32 }).collect(),
+                max,
+                curve,
+                fill,
+                preset: preset as i32,
+                note: format!("Equalizer · ±{} dB, kept on the headset", eq.max),
+            });
+        }
+    }
+
+    fn tab_lighting(&self, d: &DevState, p: &mut Page) {
+        if let Some(kb) = &d.keyboard {
+            let Some(rgb) = &kb.rgb else { return };
+            let on = rgb.effect != 0;
+            p.hero = Some(Hero {
+                label: "Brightness".into(),
+                value: (rgb.bright as f32 * 100.0 / 255.0).round(),
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                unit: "%".into(),
+                interactive: d.online,
+                dots: 41,
+                scale: strs(&["0", "25", "50", "75", "100"]),
+                note: if on { String::new() } else { "Lighting is off".into() },
+                ..Default::default()
+            });
+            let c = qmk_color(rgb.hue, rgb.sat);
+            p.dots = light_dots(match rgb.effect {
+                0 => Fx::Off,
+                1 => Fx::Static(c),
+                2 => Fx::Breathe(c),
+                _ => Fx::Cycle,
+            }, rgb.bright as f32 / 255.0);
+            let names: Vec<String> = if kb.effects.is_empty() { (0..24).map(|i| format!("Effect {i}")).collect() } else { kb.effects.clone() };
+            let sel = KB_COLORS.iter().position(|&(h, s)| (s == 0 && rgb.sat < 40) || (s != 0 && rgb.sat >= 40 && (h as i16 - rgb.hue as i16).abs() < 6)).map(|i| i as i32).unwrap_or(-1);
+            p.sections.push((
+                String::new(),
+                vec![
+                    Row::select("rgb.effect", "Effect", "", names, rgb.effect as i32),
+                    Row::range("rgb.speed", "Speed", "For animated effects.", (rgb.speed as f32 * 100.0 / 255.0).round(), 0.0, 100.0, 1.0, 0, " %"),
+                    Row::swatches("rgb.color", "Color", "", KB_COLORS.iter().map(|&(h, s)| qmk_color(h, s)).collect(), sel),
+                    Row::note("", "Saved on the keyboard itself."),
+                ],
+            ));
+            return;
+        }
+        let Some(l) = &d.light else { return };
+        let off = l.effect.is_empty() || l.effect == "Off";
+        p.hero = Some(Hero {
+            label: "Brightness".into(),
+            value: l.bright as f32,
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            unit: "%".into(),
+            interactive: d.online,
+            dots: 41,
+            scale: strs(&["0", "25", "50", "75", "100"]),
+            note: if l.effect.is_empty() { "Pick an effect to take over the lighting".into() } else { String::new() },
+            ..Default::default()
+        });
+        let c = rgb(u32::from_be_bytes([0, l.color[0], l.color[1], l.color[2]]));
+        p.dots = light_dots(
+            match l.effect.as_str() {
+                "Static" => Fx::Static(c),
+                "Breathe" => Fx::Breathe(c),
+                "Cycle" => Fx::Cycle,
+                _ => Fx::Off,
+            },
+            if off { 0.0 } else { l.bright as f32 / 100.0 },
+        );
+        let sel = l.effects.iter().position(|e| *e == l.effect).map(|i| i as i32).unwrap_or(-1);
+        let csel = LOGI_COLORS.iter().position(|&x| x == u32::from_be_bytes([0, l.color[0], l.color[1], l.color[2]])).map(|i| i as i32).unwrap_or(-1);
+        p.sections.push((
+            String::new(),
+            vec![
+                Row::seg("light.effect", "Effect", "", l.effects.clone(), sel),
+                Row::swatches("light.color", "Color", "", LOGI_COLORS.iter().map(|&c| rgb(c)).collect(), csel),
+                Row::note("", &format!("Zones: {}. Stipple sets lighting while it runs; the device's own effect returns when it quits.", l.zones.join(", "))),
+            ],
+        ));
+    }
+
+    fn tab_actuation(&self, st: &mut UiState, d: &DevState, p: &mut Page, pal: &Pal) {
+        let Some(kb) = &d.keyboard else { return };
+        let Some(prof) = &kb.analog else { return };
+        let ku = st.kb.entry(d.key.clone()).or_default();
+        ku.sel.retain(|&i| i < kb.layout.len());
+        let base = kb.default_layer;
+        let acts: Vec<u8> = kb.layout.iter().map(|k| prof.key(k.row as usize, k.col as usize).act).collect();
+        let typical = mode_of(acts.iter().copied()).unwrap_or(prof.global.act);
+        let value = if ku.per_key { ku.sel.first().map(|&i| acts[i]).unwrap_or(typical) } else { typical };
+        p.hero = Some(Hero {
+            label: "Actuation point".into(),
+            value: value as f32 / 10.0,
+            min: 0.1,
+            max: 3.9,
+            step: 0.1,
+            decimals: 1,
+            unit: "mm".into(),
+            note: if !ku.per_key {
+                "Every key".into()
+            } else if ku.sel.is_empty() {
+                "Pick keys on the board".into()
+            } else {
+                format!("{} key{} selected", ku.sel.len(), if ku.sel.len() == 1 { "" } else { "s" })
+            },
+            interactive: d.online && (!ku.per_key || !ku.sel.is_empty()),
+            dots: 39,
+            scale: strs(&["0.1 mm", "2.0 mm", "3.9 mm"]),
+            modes: strs(&["All keys", "Per key"]),
+            mode: ku.per_key as i32,
+            ..Default::default()
+        });
+        let keys = kb
+            .layout
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let (bg, fg) = heat(pal, acts[i]);
+                KeyData {
+                    x: k.x,
+                    y: k.y,
+                    w: k.w,
+                    h: k.h,
+                    top: ss(klabel(kb, base, kb.kc(base, k.row, k.col))),
+                    sub: ss(format!("{:.1}", acts[i] as f32 / 10.0)),
+                    bg,
+                    fg,
+                    sel: ku.per_key && ku.sel.contains(&i),
+                }
+            })
+            .collect();
+        p.kb = Some(kb_p(kb, keys, true, "Lighter keys trigger sooner. The keyboard stores these itself."));
+        let rt = rt_on(d, prof);
+        let rt_keys: Vec<_> = kb.layout.iter().map(|k| prof.key(k.row as usize, k.col as usize)).filter(|c| c.mode == 2).collect();
+        let sens = mode_of(rt_keys.iter().map(|c| c.sens)).unwrap_or(prof.global.sens).max(1);
+        let rls = mode_of(rt_keys.iter().map(|c| c.rls)).unwrap_or(prof.global.rls).max(1);
+        let socd = prof.socd.first().map(|s| s.kind).unwrap_or(0);
+        let socd_sel = SOCD.iter().position(|x| x.0 == socd).map(|i| i as i32).unwrap_or(0);
+        p.sections.push((
+            "Rapid trigger".into(),
+            vec![
+                Row::toggle("rt", "Rapid trigger", "Keys reset the moment they start rising and fire again the moment they go down.", rt),
+                Row::range("rt.press", "Press sensitivity", "", sens as f32 / 10.0, 0.1, 4.0, 0.1, 1, " mm").enabled(rt),
+                Row::range("rt.release", "Release sensitivity", "", rls as f32 / 10.0, 0.1, 4.0, 0.1, 1, " mm").enabled(rt),
+            ],
+        ));
+        p.sections.push((
+            "Snap tap".into(),
+            vec![Row::seg("socd", "A / D and W / S", "What happens when both keys of a pair are held.", SOCD.iter().map(|s| s.1.to_string()).collect(), socd_sel)],
+        ));
+        if kb.slots > 1 {
+            p.sections.push((
+                "Onboard profile".into(),
+                vec![Row::seg("slot", "Slot", "The keyboard keeps these itself. A Stipple profile remembers which one to use.", (1..=kb.slots).map(|n| n.to_string()).collect(), kb.slot as i32).mono()],
+            ));
+        }
+    }
+
+    fn tab_keymap(&self, st: &mut UiState, d: &DevState, p: &mut Page, pal: &Pal) {
+        let Some(kb) = &d.keyboard else { return };
+        let ku = st.kb.entry(d.key.clone()).or_default();
+        let layer = ku.layer.unwrap_or(kb.default_layer).min(kb.layers.saturating_sub(1));
+        if ku.km_key.is_some_and(|i| i >= kb.layout.len()) {
+            ku.km_key = None;
+        }
+        let keys = kb
+            .layout
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let kc = kb.kc(layer, k.row, k.col);
+                let pass = kc == keycodes::TRANSPARENT;
+                KeyData {
+                    x: k.x,
+                    y: k.y,
+                    w: k.w,
+                    h: k.h,
+                    top: ss(if pass { String::new() } else { klabel(kb, layer, kc) }),
+                    sub: ss(if pass { "▽" } else { "" }),
+                    bg: if ku.km_key == Some(i) { pal.surface2 } else { pal.key },
+                    fg: if pass { pal.muted } else { pal.text },
+                    sel: ku.km_key == Some(i),
+                }
+            })
+            .collect();
+        p.kb = Some(kb_p(kb, keys, false, "Changes are written to the keyboard right away. ▽ passes the key through to the layer below."));
+        let g = groups();
+        let gi = ku.group.min(g.len() - 1);
+        let sel = ku.km_key.and_then(|i| kb.layout.get(i));
+        let cur = sel.map(|k| kb.kc(layer, k.row, k.col));
+        p.km = Some(KmP {
+            layers: kb.layer_names.clone(),
+            layer: layer as i32,
+            from: sel.map(|k| klabel(kb, kb.default_layer, kb.kc(kb.default_layer, k.row, k.col))).unwrap_or_else(|| "—".into()),
+            to: cur.map(|c| klabel(kb, layer, c)).unwrap_or_else(|| "—".into()),
+            groups: g.iter().map(|x| x.0.to_string()).collect(),
+            group: gi as i32,
+            items: g[gi].1.iter().map(|x| x.1.clone()).collect(),
+            item: cur.and_then(|c| g[gi].1.iter().position(|x| x.0 == c)).map(|i| i as i32).unwrap_or(-1),
+        });
+    }
+
+    fn tab_device(&self, st: &UiState, d: &DevState, p: &mut Page) {
+        let mut rows = vec![
+            Row::text("Name", "", &d.name),
+            Row::text("Connection", if d.online { "" } else { "Offline right now" }, &d.link),
+            Row::text("ID", "", &format!("{:04X}:{:04X}", d.vid, d.pid)),
+            Row::text("Protocol", "", &d.protocol),
+            Row::text("Firmware", "", if d.firmware.is_empty() { "—" } else { &d.firmware }),
+        ];
+        if let Some(b) = d.battery {
+            let t = if b.mv > 0 { format!("{} % · {} mV", b.pct, b.mv) } else { format!("{} %", b.pct) };
+            rows.push(Row::text("Battery", &d.battery_src, &t));
+        }
+        let drv = match &d.desc {
+            Some(x) => format!("{} v{}{}", x.id, x.version, if x.installed { "" } else { " (built in)" }),
+            None => "Generic".into(),
+        };
+        rows.push(Row::text("Driver", "The device file that tells Stipple what this device can do.", &drv));
+        p.sections.push(("About this device".into(), rows));
+
+        let mut up = Vec::new();
+        if let Some(f) = &st.found {
+            if let Some(i) = d.desc.as_ref().and_then(|x| f.drivers.iter().position(|(dr, _, _)| dr.id == x.id)) {
+                let (dr, _, cur) = &f.drivers[i];
+                up.push(Row::button(&format!("upd.drv.{i}"), &format!("Driver v{}", dr.version), &format!("Installed: v{cur}. {}", dr.notes), "Install", true));
+            }
+            if let Some(i) = f.firmware.iter().position(|(n, _, _)| *n == d.name) {
+                let (_, cur, fw) = &f.firmware[i];
+                up.push(Row::button(&format!("upd.fw.{i}"), &format!("Firmware {}", fw.version), &format!("Installed: {cur}. Flash it with the maker's updater."), "Download", true));
+            }
+        }
+        if d.desc.as_ref().is_some_and(|x| x.firmware.is_some()) {
+            up.push(Row::button("fw.open", "Firmware downloads", "Firmware is flashed with the maker's own tool. Stipple lets you know when a new version is listed.", "Open", false));
+        }
+        if !up.is_empty() {
+            p.sections.push(("Updates".into(), up));
+        }
+    }
+
+    fn page_other(&self, p: &mut Page) {
+        p.crumb = ("Stipple".into(), "Other devices".into());
+        p.title = Some((
+            "Other devices".into(),
+            "Everything else that's plugged in. These work as normal; Stipple has no driver for their extra settings yet. Adding one is a small device file or driver.".into(),
+            vec![],
+        ));
+        let plain = self.reg.plain.lock().unwrap().clone();
+        let rows: Vec<Row> = if plain.is_empty() {
+            vec![Row::note("Nothing else found", "")]
+        } else {
+            plain.iter().map(|x| Row::text(&x.name, &x.what, &format!("{:04X}:{:04X}", x.vid, x.pid))).collect()
+        };
+        p.sections.push((String::new(), rows));
+    }
+
+    fn page_profiles(&self, st: &mut UiState, devs: &[DevState], p: &mut Page) {
+        p.crumb = ("Stipple".into(), "Profiles".into());
+        p.title = Some((
+            "Profiles".into(),
+            "A profile holds device and Windows settings. Link apps to a profile and it switches on when they come to the front.".into(),
+            vec!["New profile".into()],
+        ));
+        let c = self.cfg.lock().unwrap();
+        if st.editing >= c.profiles.len() as i32 {
+            st.editing = -1;
+        }
+        let name_of = |k: &str| devs.iter().find(|d| d.key == k).map(|d| d.name.clone()).unwrap_or_else(|| k.to_string());
+        p.profiles = c
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(i, pr)| {
+                let mut parts: Vec<String> = pr.devices.iter().filter(|(_, s)| !s.is_empty()).map(|(k, _)| name_of(k)).collect();
+                if !pr.windows.is_empty() {
+                    parts.push("Windows".into());
+                }
+                let summary = if i == 0 {
+                    if parts.is_empty() { "The base every other profile starts from.".to_string() } else { format!("The base for every profile · {}", parts.join(", ")) }
+                } else if parts.is_empty() {
+                    "Same as Default. Change something while it's active to save it here.".to_string()
+                } else {
+                    parts.join(", ")
+                };
+                ProfileData {
+                    name: ss(&pr.name),
+                    apps: ss(if pr.apps.is_empty() { "No linked apps".to_string() } else { pr.apps.join("  ·  ") }),
+                    summary: ss(summary),
+                    hotkey: ss(if i < 9 { format!("Ctrl Alt Shift {}", i + 1) } else { String::new() }),
+                    active: pr.name == c.app.active_profile,
+                }
+            })
+            .collect();
+        p.sections.push((
+            "Switching".into(),
+            vec![
+                Row::toggle("auto_switch", "Switch with the app in front", "Goes back to the profile you picked when you leave the app.", c.app.auto_switch),
+                Row::toggle("switch_toast", "Notify on automatic switches", "", c.app.switch_toast),
+                Row::note("", "Ctrl + Alt + Shift + 1…9 switches profiles from anywhere."),
+            ],
+        ));
+    }
+
+    fn page_windows(&self, p: &mut Page) {
+        p.crumb = ("Stipple".into(), "Windows".into());
+        let active = self.cfg.lock().unwrap().app.active_profile.clone();
+        p.title = Some((
+            "Windows".into(),
+            format!("Pointer and keyboard settings Windows applies to every device. Changes are saved in the {active} profile."),
+            vec!["Windows settings".into()],
+        ));
+        let i = winsys::read_input();
+        p.sections.push((
+            "Mouse".into(),
+            vec![
+                Row::range("win.pointer", "Pointer speed", "Windows' own multiplier. 10 leaves your DPI untouched.", i.pointer as f32, 1.0, 20.0, 1.0, 0, ""),
+                Row::toggle("win.epp", "Enhance pointer precision", "Windows' pointer acceleration. Most players turn it off.", i.epp),
+                Row::range("win.wheel", "Scroll lines", "Lines per wheel notch.", i.wheel as f32, 1.0, 20.0, 1.0, 0, ""),
+                Row::range("win.dbl", "Double-click time", "", i.dbl as f32, 200.0, 900.0, 10.0, 0, " ms"),
+                Row::toggle("win.swap", "Swap primary button", "For left-handed use.", i.swap),
+            ],
+        ));
+        p.sections.push((
+            "Keyboard".into(),
+            vec![
+                Row::seg("win.rep_delay", "Repeat delay", "How long a key is held before it repeats.", strs(&["250 ms", "500 ms", "750 ms", "1 s"]), i.rep_delay as i32).mono(),
+                Row::range("win.rep_rate", "Repeat rate", "", i.rep_rate as f32, 0.0, 31.0, 1.0, 0, ""),
+            ],
+        ));
+    }
+
+    fn page_settings(&self, st: &UiState, p: &mut Page) {
+        p.crumb = ("Stipple".into(), "Settings".into());
+        p.title = Some(("Settings".into(), "Stipple lives in the notification area. With its window closed it frees the window entirely.".into(), vec![]));
+        let c = self.cfg.lock().unwrap();
+        let a = &c.app;
+        let pal = palette(a.theme == "light" || (a.theme == "system" && winsys::apps_light()), &a.accent);
+        p.sections.push((
+            "General".into(),
+            vec![
+                Row::toggle("autostart", "Start with Windows", "Starts in the notification area.", a.autostart),
+                Row::toggle("start_minimized", "Start without a window", "", a.start_minimized),
+                Row::toggle("close_to_tray", "Keep running when closed", "Off quits Stipple and hands devices back to their onboard settings.", a.close_to_tray),
+            ],
+        ));
+        p.sections.push((
+            "Appearance".into(),
+            vec![
+                Row::seg("theme", "Theme", "", THEMES.iter().map(|t| t.1.to_string()).collect(), THEMES.iter().position(|t| t.0 == a.theme).unwrap_or(0) as i32),
+                Row::swatches("accent", "Accent", "", ACCENTS.iter().map(|x| if x.1 == 0 { pal.text } else { rgb(if pal.light { x.2 } else { x.1 }) }).collect(), ACCENTS.iter().position(|x| x.0 == a.accent).unwrap_or(0) as i32),
+                Row::seg("dots", "Dot grid", "The matrix behind everything.", DOTS.iter().map(|d| d.1.to_string()).collect(), DOTS.iter().position(|d| d.0 == a.dots).unwrap_or(0) as i32),
+            ],
+        ));
+        p.sections.push((
+            "Notifications".into(),
+            vec![Row::range("low_battery", "Low battery warning", "A notification when a wireless device drops to this level.", a.low_battery as f32, 5.0, 50.0, 1.0, 0, " %")],
+        ));
+        p.sections.push((
+            "Devices".into(),
+            vec![
+                Row::toggle("hidpp", "Logitech devices", "HID++ mice and headsets.", a.hidpp),
+                Row::toggle("via", "VIA keyboards", "Keychron and other QMK boards.", a.via),
+                Row::toggle("software_mode", "Stipple drives Logitech mice", "Off leaves them on their onboard profile.", a.software_mode),
+                Row::toggle("ghub_warning", "Warn when G HUB is running", "", a.ghub_warning),
+            ],
+        ));
+        let mut up = vec![
+            Row::toggle("check_updates", "Check for updates", "Once a day. Only the list of versions is downloaded; nothing is sent about you or your devices.", a.check_updates),
+            Row::field("update_url", "Update source", "Empty uses the official list on GitHub. Turn the check off to never go online.", &a.update_url, "github.com/Yassan01/stipple"),
+        ];
+        let last = if st.checking {
+            "Checking…".to_string()
+        } else if !st.update_status.is_empty() {
+            st.update_status.clone()
+        } else if a.last_update_check > 0 {
+            format!("Last checked {}", ago(a.last_update_check))
+        } else {
+            "Never checked".into()
+        };
+        up.push(Row::button("upd.check", "Drivers, firmware and Stipple", &last, if st.checking { "Checking…" } else { "Check now" }, false).enabled(!st.checking));
+        if let Some(f) = &st.found {
+            if let Some(r) = &f.app {
+                up.push(Row::button("upd.app", &format!("Stipple {}", r.version), &r.notes, "Download", true));
+            }
+            for (i, (d, name, cur)) in f.drivers.iter().enumerate() {
+                let what = if *cur == 0 { "New device support".to_string() } else { format!("v{cur} → v{}", d.version) };
+                up.push(Row::button(&format!("upd.drv.{i}"), &format!("{name} driver"), &format!("{what}. {}", d.notes), "Install", true));
+            }
+            for (i, (name, cur, fw)) in f.firmware.iter().enumerate() {
+                up.push(Row::button(&format!("upd.fw.{i}"), &format!("{name} firmware {}", fw.version), &format!("Installed: {cur}. {}", fw.notes), "Download", true));
+            }
+        }
+        p.sections.push(("Updates".into(), up));
+        p.sections.push((
+            "About".into(),
+            vec![
+                Row::text("Stipple", "Built with Slint.", env!("CARGO_PKG_VERSION")),
+                Row::button("open.config", "Settings folder", "Profiles and settings are plain TOML files.", "Open", false),
+            ],
+        ));
+    }
+}
+
+fn rt_on(d: &DevState, p: &crate::via::AnalogProfile) -> bool {
+    let Some(kb) = &d.keyboard else { return false };
+    let n = kb.layout.len().max(1);
+    kb.layout.iter().filter(|k| p.key(k.row as usize, k.col as usize).mode == 2).count() * 2 > n
+}
+
+fn kb_p(kb: &devices::Keyboard, keys: Vec<KeyData>, legend: bool, note: &str) -> KbP {
+    let w = kb.layout.iter().map(|k| k.x + k.w).fold(1.0f32, f32::max);
+    let h = kb.layout.iter().map(|k| k.y + k.h).fold(1.0f32, f32::max);
+    KbP { w, h, legend, note: note.into(), keys }
+}
+
+/// Key colors for an actuation depth in 0.1 mm: shallow keys are bright.
+fn heat(p: &Pal, act: u8) -> (Color, Color) {
+    let t = ((act.clamp(1, 39) as f32 - 1.0) / 38.0).clamp(0.0, 1.0);
+    let bg = mix(p.text, p.key, 0.3 + 0.68 * t);
+    let fg = if t < 0.25 { p.bg } else { p.text };
+    (bg, fg)
+}
+
+enum Fx {
+    Off,
+    Static(Color),
+    Breathe(Color),
+    Cycle,
+}
+
+fn light_dots(fx: Fx, bright: f32) -> Vec<LightDot> {
+    let n = 28;
+    let b = bright.clamp(0.0, 1.0);
+    (0..n)
+        .map(|i| {
+            let f = i as f32 / n as f32;
+            match &fx {
+                Fx::Off => LightDot { c: rgb(0x83837E), o: 0.25 },
+                Fx::Static(c) => LightDot { c: *c, o: 0.2 + 0.8 * b },
+                Fx::Breathe(c) => LightDot { c: *c, o: (0.2 + 0.8 * b) * (0.25 + 0.75 * (0.5 + 0.5 * (f * std::f32::consts::TAU * 1.5).sin())) },
+                Fx::Cycle => LightDot { c: hsv(f * 360.0, 0.75, 1.0), o: 0.2 + 0.8 * b },
+            }
+        })
+        .collect()
+}
+
+/// The view to show: the chosen one, or the first device while the chosen
+/// device is missing (it comes back by itself when replugged).
+fn eff_view(view: &str, devs: &[DevState]) -> String {
+    if PAGES.contains(&view) || devs.iter().any(|d| d.key == view) {
+        view.to_string()
+    } else {
+        devs.first().map(|d| d.key.clone()).unwrap_or_default()
+    }
+}
+
+/// Keychron's Cmd/Opt keycodes act as Win/Alt on the Windows layers.
+fn klabel(kb: &devices::Keyboard, layer: u8, kc: u16) -> String {
+    let l = keycodes::label(kc);
+    if kb.layer_names.get(layer as usize).is_some_and(|n| n.contains("Mac")) {
+        return l;
+    }
+    match l.as_str() {
+        "Cmd" => "Win".into(),
+        "Opt" => "Alt".into(),
+        _ => l,
+    }
+}

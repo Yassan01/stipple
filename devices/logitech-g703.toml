@@ -1,0 +1,10 @@
+id = "logitech-g703"
+version = 1
+# Lightspeed wireless id, and the USB id when the cable is plugged in
+match = ["046D:4086", "046D:C087"]
+name = "G703 LIGHTSPEED"
+kind = "mouse"
+link = "Lightspeed"
+firmware = "https://support.logi.com/hc/en-us/articles/360059641133"
+buttons = ["Left button", "Right button", "Wheel click", "Back", "Forward", "DPI button"]
+zones = ["Primary", "Logo"]

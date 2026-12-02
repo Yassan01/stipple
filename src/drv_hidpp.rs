@@ -1,0 +1,689 @@
+//! Device thread for one Logitech HID++ 2.0 device (mouse or headset).
+
+use crate::config::{Settings, Value};
+use crate::descriptor::Descriptor;
+use crate::devices::*;
+use crate::hid::Link;
+use crate::hidpp::{feat, Error, Hidpp};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Our effect names and their HID++ effect ids.
+const EFFECTS: [(&str, u16); 4] = [("Off", 0x0000), ("Static", 0x0001), ("Breathe", 0x000A), ("Cycle", 0x0003)];
+const SPY: u16 = 0x8110;
+const WIRELESS_STATUS: u16 = 0x1D4B;
+
+pub const BUTTON_ACTIONS: [&str; 15] = [
+    "Default", "Middle click", "Back", "Forward", "DPI cycle", "DPI up", "DPI down", "DPI shift (hold)",
+    "Play / pause", "Next track", "Previous track", "Volume up", "Volume down", "Mute", "Disabled",
+];
+
+struct Zone {
+    index: u8,
+    effects: Vec<(u8, u16)>,
+}
+
+struct Dev {
+    h: Hidpp,
+    st: DevState,
+    want: Settings,
+    ctx: Arc<Ctx>,
+    led: Option<(u16, Vec<Zone>)>,
+    led_taken: bool,
+    spy_on: bool,
+    spy_mask: u16,
+    shift_from: Option<u16>,
+    dirty: Vec<String>,
+    debounce: Option<Instant>,
+    next_poll: Instant,
+    inited: bool,
+    onboard_stages: Option<(Vec<u16>, usize)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, receiver: String, desc: Option<Arc<Descriptor>>, rx: Receiver<Cmd>, ctx: Arc<Ctx>) {
+    let mut st = DevState { key: key.clone(), vid, pid, protocol: "HID++".into(), ..Default::default() };
+    st.name = desc.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| "Logitech device".into());
+    st.link = desc.as_ref().and_then(|d| d.link.clone()).unwrap_or(conn.clone());
+    st.kind = match desc.as_ref().and_then(|d| d.kind.as_deref()) {
+        Some("mouse") => Kind::Mouse,
+        Some("headset") => Kind::Headset,
+        Some("keyboard") => Kind::Keyboard,
+        _ => Kind::Other,
+    };
+    if !receiver.is_empty() {
+        st.meta.push(receiver);
+    } else {
+        st.meta.push(conn);
+    }
+    st.desc = desc;
+    let want = ctx.settings(&key);
+    let mut d = Dev {
+        h: Hidpp::new(link, idx),
+        st,
+        want,
+        ctx,
+        led: None,
+        led_taken: false,
+        spy_on: false,
+        spy_mask: 0,
+        shift_from: None,
+        dirty: Vec::new(),
+        debounce: None,
+        next_poll: Instant::now(),
+        inited: false,
+        onboard_stages: None,
+    };
+    d.init();
+    loop {
+        let now = Instant::now();
+        let mut until = d.next_poll;
+        if let Some(t) = d.debounce {
+            until = until.min(t);
+        }
+        match rx.recv_timeout(until.saturating_duration_since(now)) {
+            Ok(Cmd::Set(k, v)) => d.set(k, v),
+            Ok(Cmd::Apply(s)) => {
+                d.want.extend(s);
+                d.reflect();
+                if d.st.online {
+                    d.apply_all();
+                }
+                d.publish();
+            }
+            Ok(Cmd::Input) => d.input(),
+            Ok(Cmd::Poll) => d.poll(),
+            Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                d.shutdown();
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        if d.debounce.is_some_and(|t| t <= now) {
+            d.debounce = None;
+            d.flush();
+        }
+        if d.next_poll <= now {
+            d.poll();
+        }
+        if d.h.link.dead.get() {
+            return;
+        }
+    }
+}
+
+fn hz(ms: u8) -> u16 {
+    if ms == 0 {
+        0
+    } else {
+        1000 / ms as u16
+    }
+}
+
+fn parse_color(s: &str) -> [u8; 3] {
+    let n = u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0xFFFFFF);
+    [(n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
+impl Dev {
+    fn publish(&mut self) {
+        self.ctx.publish(&mut self.st);
+    }
+
+    fn offline(&mut self, why: &str) {
+        if self.st.online || self.st.status != why {
+            self.st.online = false;
+            self.st.status = why.into();
+            self.publish();
+        }
+        self.next_poll = Instant::now() + Duration::from_secs(20);
+    }
+
+    fn software(&self) -> bool {
+        self.want.get("software").and_then(|v| v.bool()).unwrap_or_else(|| self.ctx.software_mode())
+    }
+
+    fn init(&mut self) {
+        self.next_poll = Instant::now() + Duration::from_secs(120);
+        let ver = match self.h.ping() {
+            Ok(v) => v,
+            Err(Error::Receiver(_)) | Err(Error::Timeout) => return self.offline("Asleep or switched off"),
+            Err(_) => return self.offline("Not responding"),
+        };
+        self.st.online = true;
+        self.st.status.clear();
+        if self.st.desc.as_ref().and_then(|d| d.name.as_ref()).is_none() {
+            if let Ok(n) = self.h.name() {
+                self.st.name = n;
+            }
+        }
+        if let Ok(fw) = self.h.firmware() {
+            if let Some((_, s)) = fw.iter().find(|f| f.0 == 0) {
+                self.st.firmware = s.clone();
+            }
+        }
+        let has_dpi = self.h.has(feat::ADJUSTABLE_DPI);
+        let has_side = self.h.has(feat::SIDETONE);
+        if self.st.kind == Kind::Other {
+            self.st.kind = if has_dpi { Kind::Mouse } else if has_side { Kind::Headset } else { Kind::Other };
+        }
+        let kind = match self.st.kind {
+            Kind::Mouse => "Mouse",
+            Kind::Headset => "Headset",
+            Kind::Keyboard => "Keyboard",
+            Kind::Other => "Device",
+        };
+        let place = self.st.meta.first().cloned().unwrap_or_default();
+        self.st.meta = vec![kind.into(), place, format!("{:04X}:{:04X}", self.st.vid, self.st.pid), format!("HID++ {}.{}", ver.0, ver.1)];
+        if !self.st.firmware.is_empty() {
+            self.st.meta.push(self.st.firmware.clone());
+        }
+        self.read_battery();
+
+        if has_dpi {
+            let mut m = Mouse::default();
+            if let Ok(i) = self.h.dpi() {
+                m.min = i.min;
+                m.max = i.max;
+                m.step = i.step.max(1);
+                if i.step == 0 && !i.list.is_empty() {
+                    m.step = 50;
+                }
+            }
+            if self.h.has(feat::REPORT_RATE) {
+                if let Ok((list, cur)) = self.h.report_rate() {
+                    m.rates = list.iter().map(|&ms| hz(ms)).collect();
+                    m.rates.sort();
+                    m.rate = hz(cur);
+                }
+            }
+            if self.h.has(feat::ONBOARD_PROFILES) {
+                self.read_onboard(&mut m);
+            }
+            let names = self.st.desc.as_ref().map(|d| d.buttons.clone()).unwrap_or_default();
+            let count = if self.h.has(SPY) { self.h.call(SPY, 0, &[]).map(|r| r[0]).unwrap_or(0) as usize } else { 0 };
+            for b in 0..count.max(names.len()).min(16) {
+                let n = names.get(b).cloned().unwrap_or_else(|| format!("Button {}", b + 1));
+                m.buttons.push((n, String::new()));
+            }
+            self.st.mouse = Some(m);
+        }
+        if has_side || self.h.has(feat::EQUALIZER) {
+            let mut hs = Headset::default();
+            if has_side {
+                hs.sidetone = self.h.sidetone().ok();
+            }
+            if self.h.has(feat::EQUALIZER) {
+                hs.eq = self.read_eq();
+            }
+            self.st.headset = Some(hs);
+        }
+        self.read_led();
+        self.inited = true;
+        self.reflect();
+        self.apply_all();
+        self.publish();
+    }
+
+    fn read_battery(&mut self) -> bool {
+        let src = [
+            (feat::UNIFIED_BATTERY, "HID++ 0x1004 · battery level"),
+            (feat::BATTERY_STATUS, "HID++ 0x1000 · battery level"),
+            (feat::BATTERY_VOLTAGE, "HID++ 0x1001 · battery voltage"),
+            (feat::ADC_MEASUREMENT, "HID++ 0x1F20 · ADC measurement"),
+        ];
+        match self.h.battery() {
+            Ok(b) => {
+                self.st.battery = Some(Bat { pct: b.pct, charging: b.charging, mv: b.mv });
+                if let Some((_, s)) = src.iter().find(|(f, _)| self.h.version_of(*f) > 0 || matches!(self.h.feature(*f), Ok(i) if i > 0)) {
+                    self.st.battery_src = s.to_string();
+                }
+                true
+            }
+            Err(Error::Proto(9)) | Err(Error::Proto(6)) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn read_onboard(&mut self, m: &mut Mouse) {
+        let mode = self.h.onboard_mode().unwrap_or(1);
+        m.software = mode == 2;
+        // first enabled profile from the directory in sector 0
+        let Ok(dir) = self.h.call(feat::ONBOARD_PROFILES, 5, &[0, 0, 0, 0]) else { return };
+        let mut sector = None;
+        for e in dir.chunks(4) {
+            if e[0] == 0xFF {
+                break;
+            }
+            if e[2] != 0 {
+                sector = Some(u16::from_be_bytes([e[0], e[1]]));
+                break;
+            }
+        }
+        let Some(sec) = sector else { return };
+        let Ok(p) = self.h.call(feat::ONBOARD_PROFILES, 5, &[(sec >> 8) as u8, sec as u8, 0, 0]) else { return };
+        let stages: Vec<u16> = (0..5).map(|i| u16::from_le_bytes([p[3 + i * 2], p[4 + i * 2]])).filter(|&v| v != 0 && v != 0xFFFF).collect();
+        if stages.is_empty() {
+            return;
+        }
+        let def = (p[1] as usize).min(stages.len() - 1);
+        let txt: Vec<String> = stages.iter().map(|v| v.to_string()).collect();
+        m.onboard = Some(format!("{} dpi · {} Hz", txt.join(" · "), hz(p[0])));
+        self.onboard_stages = Some((stages, def));
+    }
+
+    fn read_eq(&mut self) -> Option<Eq> {
+        let info = self.h.call(feat::EQUALIZER, 0, &[]).ok()?;
+        let n = info[0].min(16) as usize;
+        let range = info[1] as i8;
+        let mut eq = Eq { min: if info[3] != 0 { info[3] as i8 } else { -range }, max: if info[4] != 0 { info[4] as i8 } else { range }, ..Default::default() };
+        let mut start = 0;
+        while eq.freqs.len() < n {
+            let r = self.h.call(feat::EQUALIZER, 1, &[start as u8]).ok()?;
+            for i in 0..7 {
+                if eq.freqs.len() >= n {
+                    break;
+                }
+                eq.freqs.push(u16::from_be_bytes([r[1 + i * 2], r[2 + i * 2]]));
+            }
+            start += 7;
+        }
+        let g = self.h.call(feat::EQUALIZER, 2, &[0]).ok()?;
+        eq.gains = (0..n).map(|i| g[1 + i] as i8).collect();
+        Some(eq)
+    }
+
+    fn read_led(&mut self) {
+        let names = self.st.desc.as_ref().map(|d| d.zones.clone()).unwrap_or_default();
+        let mut zones = Vec::new();
+        let mut zone_names = Vec::new();
+        let f;
+        if self.h.has(feat::COLOR_LED_EFFECTS) {
+            f = feat::COLOR_LED_EFFECTS;
+            let Ok(info) = self.h.call(f, 0, &[]) else { return };
+            for z in 0..info[0].min(8) {
+                let Ok(zi) = self.h.call(f, 1, &[z]) else { continue };
+                let mut eff = Vec::new();
+                for e in 0..zi[3].min(16) {
+                    if let Ok(ei) = self.h.call(f, 2, &[z, e]) {
+                        eff.push((e, u16::from_be_bytes([ei[2], ei[3]])));
+                    }
+                }
+                zone_names.push(names.get(z as usize).cloned().unwrap_or_else(|| loc_name(u16::from_be_bytes([zi[1], zi[2]]))));
+                zones.push(Zone { index: z, effects: eff });
+            }
+        } else if self.h.has(feat::RGB_EFFECTS) {
+            f = feat::RGB_EFFECTS;
+            let Ok(info) = self.h.call(f, 0, &[0xFF, 0xFF, 0]) else { return };
+            for z in 0..info[2].min(8) {
+                let Ok(zi) = self.h.call(f, 0, &[z, 0xFF, 0]) else { continue };
+                let mut eff = Vec::new();
+                for e in 0..zi[4].min(16) {
+                    if let Ok(ei) = self.h.call(f, 0, &[z, e, 0]) {
+                        eff.push((e, u16::from_be_bytes([ei[2], ei[3]])));
+                    }
+                }
+                zone_names.push(names.get(z as usize).cloned().unwrap_or_else(|| loc_name(u16::from_be_bytes([zi[2], zi[3]]))));
+                zones.push(Zone { index: z, effects: eff });
+            }
+        } else {
+            return;
+        }
+        if zones.is_empty() {
+            return;
+        }
+        let effects = EFFECTS.iter().filter(|(_, id)| zones.iter().all(|z| z.effects.iter().any(|e| e.1 == *id))).map(|(n, _)| n.to_string()).collect();
+        self.st.light = Some(Light { zones: zone_names, effects, effect: String::new(), color: [255, 255, 255], bright: 100 });
+        self.led = Some((f, zones));
+    }
+
+    /// Copy wanted settings into the published state.
+    fn reflect(&mut self) {
+        let w = &self.want;
+        let sw = self.software();
+        if let Some(m) = &mut self.st.mouse {
+            let (def_stages, def_stage) = self.onboard_stages.clone().unwrap_or((vec![400, 800, 1600, 3200, 6400], 1));
+            m.stages = w.get("dpi.stages").and_then(|v| v.list()).map(|l| l.iter().map(|&x| x.clamp(50, 65535) as u16).collect()).filter(|v: &Vec<u16>| !v.is_empty()).unwrap_or(def_stages);
+            m.stage = w.get("dpi.stage").and_then(|v| v.int()).map(|x| x.max(0) as usize).unwrap_or(def_stage).min(m.stages.len() - 1);
+            if let Some(r) = w.get("rate").and_then(|v| v.int()) {
+                if m.rates.contains(&(r as u16)) {
+                    m.rate = r as u16;
+                }
+            }
+            m.software = sw;
+            for (i, b) in m.buttons.iter_mut().enumerate() {
+                b.1 = w.get(&format!("button.{}", i + 1)).and_then(|v| v.str()).map(String::from).unwrap_or_else(|| default_action(i).into());
+            }
+        }
+        if let Some(l) = &mut self.st.light {
+            if let Some(e) = w.get("light.effect").and_then(|v| v.str()) {
+                l.effect = e.into();
+            }
+            if let Some(c) = w.get("light.color").and_then(|v| v.str()) {
+                l.color = parse_color(c);
+            }
+            if let Some(b) = w.get("light.bright").and_then(|v| v.int()) {
+                l.bright = b.clamp(0, 100) as u8;
+            }
+        }
+        if let Some(hs) = &mut self.st.headset {
+            if let Some(s) = w.get("sidetone").and_then(|v| v.int()) {
+                hs.sidetone = Some(s.clamp(0, 100) as u8);
+            }
+            if let Some(eq) = &mut hs.eq {
+                if let Some(g) = w.get("eq").and_then(|v| v.list()) {
+                    if g.len() == eq.gains.len() {
+                        eq.gains = g.iter().map(|&x| x.clamp(eq.min as i64, eq.max as i64) as i8).collect();
+                    }
+                }
+                eq.preset = w.get("eq.preset").and_then(|v| v.str()).unwrap_or("Custom").into();
+            }
+        }
+    }
+
+    fn set(&mut self, k: String, v: Value) {
+        self.want.insert(k.clone(), v);
+        self.reflect();
+        self.publish();
+        if !self.dirty.contains(&k) {
+            self.dirty.push(k);
+        }
+        self.debounce = Some(Instant::now() + Duration::from_millis(70));
+    }
+
+    fn flush(&mut self) {
+        if !self.st.online {
+            self.dirty.clear();
+            return;
+        }
+        let keys = std::mem::take(&mut self.dirty);
+        let mut light = false;
+        for k in keys {
+            match k.as_str() {
+                "dpi.stages" | "dpi.stage" => self.apply_dpi(),
+                "rate" => self.apply_rate(),
+                "software" => self.apply_all(),
+                "sidetone" => {
+                    if let Some(s) = self.st.headset.as_ref().and_then(|h| h.sidetone) {
+                        let _ = self.h.set_sidetone(s);
+                    }
+                }
+                "eq" | "eq.preset" => self.apply_eq(),
+                k if k.starts_with("light.") => light = true,
+                k if k.starts_with("button.") => self.apply_buttons(),
+                _ => {}
+            }
+        }
+        if light {
+            self.apply_light();
+        }
+    }
+
+    fn apply_all(&mut self) {
+        if self.st.mouse.is_some() && self.h.has(feat::ONBOARD_PROFILES) {
+            let want = if self.software() { 2 } else { 1 };
+            if self.h.onboard_mode().ok() != Some(want) {
+                let _ = self.h.set_onboard_mode(want);
+            }
+        }
+        self.apply_dpi();
+        self.apply_rate();
+        self.apply_buttons();
+        if self.want.contains_key("sidetone") {
+            if let Some(s) = self.st.headset.as_ref().and_then(|h| h.sidetone) {
+                let _ = self.h.set_sidetone(s);
+            }
+        }
+        if self.want.contains_key("eq") {
+            self.apply_eq();
+        }
+        if self.want.keys().any(|k| k.starts_with("light.")) {
+            self.apply_light();
+        }
+    }
+
+    fn apply_dpi(&mut self) {
+        if !self.software() {
+            return;
+        }
+        if let Some(m) = &self.st.mouse {
+            if let Some(&dpi) = m.stages.get(m.stage) {
+                let _ = self.h.set_dpi(dpi);
+            }
+        }
+    }
+
+    fn apply_rate(&mut self) {
+        if !self.software() {
+            return;
+        }
+        if let Some(m) = &self.st.mouse {
+            if m.rate > 0 && self.want.contains_key("rate") {
+                let _ = self.h.set_report_rate((1000 / m.rate).max(1) as u8);
+            }
+        }
+    }
+
+    /// Buttons with an action other than Default are taken away from the
+    /// mouse and handled here, through button spy notifications.
+    fn apply_buttons(&mut self) {
+        let Some(m) = &self.st.mouse else { return };
+        if !self.h.has(SPY) {
+            return;
+        }
+        let sw = self.software();
+        let need_spy = sw && m.buttons.iter().any(|b| b.1 != "Default");
+        // remap table: button n → n, or 0 when Stipple handles it (never 1 and 2)
+        let mut remap = [0u8; 16];
+        for (i, b) in m.buttons.iter().enumerate().take(16) {
+            let native = i < 2 || b.1 == "Default" || !sw;
+            remap[i] = if native { (i + 1) as u8 } else { 0 };
+        }
+        if let Ok(cur) = self.h.call(SPY, 3, &[]) {
+            if cur[..m.buttons.len().min(16)] != remap[..m.buttons.len().min(16)] {
+                let _ = self.h.call(SPY, 4, &remap);
+            }
+        }
+        if need_spy {
+            let _ = self.h.call(SPY, 1, &[]);
+            self.spy_on = true;
+        } else if self.spy_on {
+            let _ = self.h.call(SPY, 2, &[]);
+            self.spy_on = false;
+        }
+    }
+
+    fn apply_eq(&mut self) {
+        if let Some(eq) = self.st.headset.as_ref().and_then(|h| h.eq.as_ref()) {
+            let mut p = vec![0x02u8];
+            p.extend(eq.gains.iter().map(|&g| g as u8));
+            let _ = self.h.call(feat::EQUALIZER, 3, &p);
+        }
+    }
+
+    fn apply_light(&mut self) {
+        let Some(l) = self.st.light.clone() else { return };
+        let Some((f, zones)) = &self.led else { return };
+        let f = *f;
+        let Some(&(_, id)) = EFFECTS.iter().find(|(n, _)| *n == l.effect) else { return };
+        if f == feat::RGB_EFFECTS && !self.led_taken {
+            // take LED control from the onboard profile, like G HUB does
+            let _ = self.h.call(f, 5, &[1, 3, 5]);
+            self.led_taken = true;
+        }
+        let b = l.bright.min(100);
+        let sc = |c: u8| ((c as u16 * b as u16) / 100) as u8;
+        let mut params = [0u8; 10];
+        match id {
+            0x0001 => params[..3].copy_from_slice(&[sc(l.color[0]), sc(l.color[1]), sc(l.color[2])]),
+            0x000A => {
+                params[..3].copy_from_slice(&l.color);
+                params[3..5].copy_from_slice(&4000u16.to_be_bytes());
+                params[6] = b.max(1);
+            }
+            0x0003 => {
+                params[5..7].copy_from_slice(&8000u16.to_be_bytes());
+                params[7] = b.max(1);
+            }
+            _ => {}
+        }
+        let zl: Vec<(u8, u8)> = zones.iter().filter_map(|z| z.effects.iter().find(|e| e.1 == id).map(|e| (z.index, e.0))).collect();
+        for (zi, ei) in zl {
+            let mut p = vec![zi, ei];
+            p.extend_from_slice(&params);
+            p.push(0); // volatile: don't wear out flash on every slider step
+            let func = if f == feat::COLOR_LED_EFFECTS { 3 } else { 1 };
+            let _ = self.h.call(f, func, &p);
+        }
+    }
+
+    fn poll(&mut self) {
+        if !self.inited || !self.st.online {
+            self.init();
+            return;
+        }
+        self.next_poll = Instant::now() + Duration::from_secs(120);
+        let before = self.st.battery;
+        if self.read_battery() {
+            if self.st.battery != before {
+                self.publish();
+            }
+        } else {
+            self.offline("Asleep or switched off");
+        }
+    }
+
+    fn input(&mut self) {
+        let reps = self.h.link.take_unsolicited();
+        let bat = [feat::BATTERY_VOLTAGE, feat::ADC_MEASUREMENT, feat::BATTERY_STATUS, feat::UNIFIED_BATTERY].map(|f| self.h.feature(f).unwrap_or(0));
+        let spy = if self.h.has(SPY) { self.h.feature(SPY).unwrap_or(0) } else { 0 };
+        let ws = if self.h.has(WIRELESS_STATUS) { self.h.feature(WIRELESS_STATUS).unwrap_or(0) } else { 0 };
+        for r in reps {
+            if r.len() < 7 || r[1] != self.h.idx {
+                continue;
+            }
+            if r[0] == 0x10 && r[2] == 0x41 {
+                if r[4] & 0x40 != 0 {
+                    self.offline("Asleep or switched off");
+                } else if !self.st.online {
+                    self.next_poll = Instant::now() + Duration::from_millis(400);
+                    self.inited = false;
+                }
+                continue;
+            }
+            if r[2] == 0 || r[2] == 0xFF || r[2] == 0x8F || r[3] & 0x0F != 0 {
+                continue; // responses to other software, errors, register traffic
+            }
+            if !self.st.online {
+                self.inited = false;
+                self.next_poll = Instant::now() + Duration::from_millis(300);
+                continue;
+            }
+            let f = r[2];
+            if f == spy && spy != 0 {
+                self.buttons(u16::from_be_bytes([r[4], r[5]]));
+            } else if f == ws && ws != 0 {
+                // the device reconnected and may have forgotten host settings
+                self.inited = false;
+                self.next_poll = Instant::now() + Duration::from_millis(300);
+            } else if bat.contains(&f) {
+                if self.read_battery() {
+                    self.publish();
+                }
+            }
+        }
+    }
+
+    fn buttons(&mut self, mask: u16) {
+        let down = mask & !self.spy_mask;
+        let up = self.spy_mask & !mask;
+        self.spy_mask = mask;
+        for b in 0..16usize {
+            let bit = 1u16 << b;
+            if down & bit != 0 {
+                self.button(b, true);
+            }
+            if up & bit != 0 {
+                self.button(b, false);
+            }
+        }
+    }
+
+    fn button(&mut self, b: usize, down: bool) {
+        let action = self.st.mouse.as_ref().and_then(|m| m.buttons.get(b)).map(|x| x.1.clone()).unwrap_or_default();
+        use crate::winsys::{media, mouse_button};
+        match action.as_str() {
+            "DPI cycle" | "DPI up" | "DPI down" if down => {
+                let Some(m) = &mut self.st.mouse else { return };
+                let n = m.stages.len();
+                m.stage = match action.as_str() {
+                    "DPI up" => (m.stage + 1).min(n - 1),
+                    "DPI down" => m.stage.saturating_sub(1),
+                    _ => (m.stage + 1) % n,
+                };
+                let s = m.stage as i64;
+                self.apply_dpi();
+                self.ctx.remember(&self.st.key, "dpi.stage", Value::Int(s));
+                self.want.insert("dpi.stage".into(), Value::Int(s));
+                self.publish();
+            }
+            "DPI shift (hold)" => {
+                let Some(m) = &self.st.mouse else { return };
+                if down {
+                    let low = *m.stages.iter().min().unwrap_or(&400);
+                    self.shift_from = m.stages.get(m.stage).copied();
+                    let _ = self.h.set_dpi(low);
+                } else if let Some(v) = self.shift_from.take() {
+                    let _ = self.h.set_dpi(v);
+                }
+            }
+            "Middle click" => mouse_button(2, down),
+            "Back" => mouse_button(3, down),
+            "Forward" => mouse_button(4, down),
+            "Play / pause" if down => media(0xB3),
+            "Next track" if down => media(0xB0),
+            "Previous track" if down => media(0xB1),
+            "Volume up" if down => media(0xAF),
+            "Volume down" if down => media(0xAE),
+            "Mute" if down => media(0xAD),
+            _ => {}
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if !self.st.online || self.h.link.dead.get() {
+            return;
+        }
+        if self.spy_on {
+            let _ = self.h.call(SPY, 2, &[]);
+            let n = self.st.mouse.as_ref().map(|m| m.buttons.len()).unwrap_or(5).min(16);
+            let id: Vec<u8> = (1..=n as u8).collect();
+            let _ = self.h.call(SPY, 4, &id);
+        }
+        // Hand the mouse back to its onboard profile so every button and the
+        // DPI button keep working without Stipple.
+        if self.st.mouse.is_some() && self.software() && self.h.has(feat::ONBOARD_PROFILES) {
+            let _ = self.h.set_onboard_mode(1);
+        }
+    }
+}
+
+pub fn default_action(i: usize) -> &'static str {
+    if i == 5 {
+        "DPI cycle"
+    } else {
+        "Default"
+    }
+}
+
+fn loc_name(l: u16) -> String {
+    match l {
+        1 => "Primary".into(),
+        2 => "Logo".into(),
+        3 => "Left".into(),
+        4 => "Right".into(),
+        _ => format!("Zone {l}"),
+    }
+}
