@@ -20,6 +20,13 @@ pub fn run() -> String {
         let _ = writeln!(o, "{:04X}:{:04X}  {} / {}  serial={:?} rel={:04X}", d.vid, d.pid, d.manufacturer, d.product, d.serial, d.release);
         for i in &d.ifaces {
             let _ = writeln!(o, "    MI_{:02} page {:04X} usage {:04X}", i.interface, i.usage_page, i.usage);
+            // what a headset's media / telephony keys mean
+            if matches!(i.usage_page, 0x0B | 0x0C) {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = api.open_path(&i.path).and_then(|h| h.get_report_descriptor(&mut buf)) {
+                    let _ = writeln!(o, "      descriptor {:02X?}", &buf[..n]);
+                }
+            }
         }
     }
     let _ = writeln!(o);
@@ -137,8 +144,14 @@ fn probe_logitech(api: &HidApi, d: &PhysDev, o: &mut String) {
                             let _ = writeln!(o, "         effect {e}: {:02X?}", h.call(feat::COLOR_LED_EFFECTS, 2, &[z, e]));
                         }
                     }
+                    let _ = writeln!(o, "       zone {z} current: {:02X?}", h.call(feat::COLOR_LED_EFFECTS, 0x0E, &[z]));
                 }
             }
+            let _ = writeln!(o, "     led control: {:02X?}", h.call(feat::COLOR_LED_EFFECTS, 7, &[]));
+        }
+        if h.has(0x8010) {
+            let _ = writeln!(o, "     g-keys count: {:02X?}", h.call(0x8010, 0, &[]));
+            let _ = writeln!(o, "     g-keys layout: {:02X?}", h.call(0x8010, 1, &[]));
         }
         if h.has(feat::RGB_EFFECTS) {
             let info = h.call(feat::RGB_EFFECTS, 0, &[0xFF, 0xFF, 0]);
@@ -226,11 +239,11 @@ pub fn listen(secs: u64) -> String {
     let mut links = Vec::new();
     for d in &devs {
         if d.vid == 0x046D {
-            if let Some((_, reads)) = hidpp_paths(d) {
-                for p in reads {
-                    if let Ok(r) = api.open_path(&p) {
-                        links.push((format!("{:04X}", d.pid), r));
-                    }
+            // every channel except mice and keyboards (Windows holds those):
+            // HID++, media keys (0x0C), telephony (0x0B, a headset's mute button)
+            for i in d.ifaces.iter().filter(|i| !(i.usage_page == 1 && matches!(i.usage, 2 | 6))) {
+                if let Ok(r) = api.open_path(&i.path) {
+                    links.push((format!("{:04X} p{:04X}", d.pid, i.usage_page), r));
                 }
             }
         }
@@ -259,4 +272,27 @@ pub fn listen(secs: u64) -> String {
         }
     }
     o
+}
+
+/// `--call <vid:pid> <index> <feature> <fn> [bytes…]` (all hex): send one
+/// HID++ 2.0 request and print the reply. A protocol-work tool; unlike
+/// --probe it can write, so it is never run by the app itself.
+pub fn call(args: &[String]) -> String {
+    let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let usage = "usage: --call <vid:pid> <device index> <feature> <function> [bytes…], all hex\n".to_string();
+    let (Some(vp), Some(idx), Some(f), Some(func)) = (args.first(), args.get(1).and_then(|s| hex(s)), args.get(2).and_then(|s| hex(s)), args.get(3).and_then(|s| hex(s))) else {
+        return usage;
+    };
+    let Some((v, p)) = vp.split_once(':').and_then(|(v, p)| Some((hex(v)? as u16, hex(p)? as u16))) else { return usage };
+    let bytes: Vec<u8> = args[4..].iter().filter_map(|s| hex(s)).map(|b| b as u8).collect();
+    let mut api = match { #[allow(deprecated)] HidApi::new_without_enumerate() } {
+        Ok(a) => a,
+        Err(e) => return format!("hidapi: {e}\n"),
+    };
+    let devs = hid::enumerate(&mut api);
+    let Some(d) = devs.iter().find(|d| d.vid == v && d.pid == p && (d.has_page(0xFF00) || d.has_page(0xFF43))) else { return format!("{vp} not found\n") };
+    let Some((w, reads)) = hidpp_paths(d) else { return "no HID++ interface\n".into() };
+    let Some(link) = Link::open(&api, &w, &reads, None) else { return "cannot open\n".into() };
+    let mut h = Hidpp::new(link, idx as u8);
+    format!("{:04X} fn{func:X} {:02X?} -> {:02X?}\n", f, bytes, h.call(f as u16, func as u8, &bytes))
 }

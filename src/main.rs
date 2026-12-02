@@ -1,11 +1,13 @@
 // No console window in release builds; --probe attaches to the caller's.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod config;
 mod descriptor;
 mod devices;
 mod drv_hidpp;
 mod drv_via;
+mod ghub;
 mod hid;
 mod hidpp;
 mod keycodes;
@@ -21,6 +23,48 @@ fn main() {
     if args.iter().any(|a| a == "--probe") {
         winsys::attach_console();
         print!("{}", probe::run());
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--say") {
+        // `stipple --say "Battery 50 percent" G733`: the battery announcement, by hand
+        winsys::attach_console();
+        let text = args.get(i + 1).cloned().unwrap_or_default();
+        let hint = args.get(i + 2).cloned().unwrap_or_default();
+        print!("{}", audio::say_now(&text, &hint));
+        return;
+    }
+    if args.iter().any(|a| a == "--ghub") {
+        // What an import from G HUB would set; changes nothing.
+        winsys::attach_console();
+        let mut c = config::Config::load();
+        match ghub::import(&mut c) {
+            Ok(lines) => {
+                lines.iter().for_each(|l| println!("{l}"));
+                for (k, s) in &c.profiles[0].devices {
+                    println!("[{k}]");
+                    s.iter().for_each(|(n, v)| println!("  {n} = {v:?}"));
+                }
+            }
+            Err(e) => println!("{e}"),
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--mic") {
+        // `stipple --mic G733`: what the headset's mute button does, without the voice
+        winsys::attach_console();
+        let hint = args.get(i + 1).cloned().unwrap_or_default();
+        println!("{}", audio::toggle_mic_now(&hint).map(|m| if m { "muted" } else { "on" }).unwrap_or("no such microphone"));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--voice") {
+        // `stipple --voice [folder]`: list the prompts, and save them there to listen to
+        winsys::attach_console();
+        print!("{}", audio::clip_report(args.get(i + 1).map(std::path::Path::new)));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--call") {
+        winsys::attach_console();
+        print!("{}", probe::call(&args[i + 1..]));
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--listen") {

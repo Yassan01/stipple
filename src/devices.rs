@@ -65,6 +65,11 @@ pub struct Eq {
 pub struct Headset {
     pub sidetone: Option<u8>,
     pub eq: Option<Eq>,
+    /// Buttons the headset hands to Stipple (HID++ G-keys): name, action.
+    pub keys: Vec<(String, String)>,
+    /// Some when it has such buttons; true = spoken prompts (mic muted / on,
+    /// low battery warning)
+    pub voice: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

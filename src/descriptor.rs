@@ -25,6 +25,10 @@ pub struct Descriptor {
     pub link: Option<String>,
     pub firmware: Option<String>,
     pub buttons: Vec<String>,
+    /// Headset buttons reported as G-keys, in key order, and what each does
+    /// by default (an action from drv_hidpp::HEADSET_ACTIONS).
+    pub keys: Vec<String>,
+    pub key_actions: Vec<String>,
     pub zones: Vec<String>,
     pub layer_names: Vec<String>,
     pub effects: Vec<String>,

@@ -5,9 +5,10 @@
 
 use crate::config::{Config, Value};
 use crate::devices::{self, Cmd, Ctx, DevState, Msg, Registry};
+use crate::audio::{self, Flow};
 use crate::{drv_hidpp, keycodes, tray, updates, winsys};
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +36,8 @@ const EQ_PRESETS: [(&str, [i8; 10]); 4] = [
 const SOCD: [(u8, &str); 4] = [(0, "Off"), (3, "Last input"), (1, "Deeper press"), (6, "Neutral")];
 /// Windows shell processes that shouldn't flip profiles back and forth
 const SHELL: [&str; 6] = ["explorer.exe", "searchhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "lockapp.exe", "stipple.exe"];
-const GHUB: [&str; 4] = ["lghub.exe", "lghub_agent.exe", "lghub_system_tray.exe", "lghub_updater.exe"];
+// lghub_updater is a Windows service that runs whether or not G HUB does.
+const GHUB: [&str; 3] = ["lghub.exe", "lghub_agent.exe", "lghub_system_tray.exe"];
 const PAGES: [&str; 4] = ["other", "profiles", "windows", "settings"];
 
 // ---------- colors ----------
@@ -218,6 +220,8 @@ struct Hero {
     scale: Vec<String>,
     modes: Vec<String>,
     mode: i32,
+    /// draw the slider in the warning color (muted)
+    warn: bool,
 }
 
 struct Head {
@@ -267,6 +271,7 @@ struct Page {
     stages: Vec<String>,
     stage: i32,
     stage_note: String,
+    stage_editable: bool,
     dots: Vec<LightDot>,
     eq: Option<EqP>,
     kb: Option<KbP>,
@@ -302,6 +307,9 @@ struct UiState {
     notified: String,
     ghub: bool,
     ghub_dismissed: bool,
+    ghub_import: String,
+    /// a device arrived during an update check: check again afterwards
+    recheck: bool,
     warned: HashSet<String>,
     manual_profile: String,
     auto: bool,
@@ -371,6 +379,13 @@ struct App {
     toast_timer: Timer,
     send_timer: Timer,
     slow_timer: Timer,
+    /// re-reads Windows volume once a second while a sound page is open
+    audio_timer: Timer,
+    /// Windows sound endpoints by (device, direction), resolved on first use
+    audio: RefCell<HashMap<(String, Flow), audio::Endpoint>>,
+    /// what the open sound page shows: (volume, muted)
+    audio_seen: Cell<Option<(f32, bool)>>,
+    audio_page: Cell<Option<Flow>>,
 }
 
 thread_local! {
@@ -491,9 +506,12 @@ fn tabs_for(d: &DevState) -> Vec<&'static str> {
             t.push("Buttons");
         }
     }
-    if let Some(h) = &d.headset {
-        if h.sidetone.is_some() || h.eq.is_some() {
-            t.push("Sound");
+    if d.headset.is_some() {
+        // volume and mic level come from Windows, so every headset has both
+        t.push("Sound");
+        t.push("Microphone");
+        if d.headset.as_ref().is_some_and(|h| !h.keys.is_empty()) {
+            t.push("Buttons");
         }
     }
     if let Some(k) = &d.keyboard {
@@ -541,7 +559,11 @@ fn dev_value(d: &DevState, k: &str) -> Option<Value> {
             "sidetone" => return h.sidetone.map(|s| Value::Int(s as i64)),
             "eq" => return h.eq.as_ref().map(|e| Value::List(e.gains.iter().map(|&g| g as i64).collect())),
             "eq.preset" => return h.eq.as_ref().map(|e| Value::Str(e.preset.clone())),
+            "voice" => return h.voice.map(Value::Bool),
             _ => {}
+        }
+        if let Some(n) = k.strip_prefix("key.").and_then(|n| n.parse::<usize>().ok()) {
+            return h.keys.get(n.wrapping_sub(1)).map(|b| Value::Str(b.1.clone()));
         }
     }
     if let Some(kb) = &d.keyboard {
@@ -599,6 +621,12 @@ pub fn run(hidden: bool, view: Option<String>) {
     }
     let mut cfg = Config::load();
     cfg.app.autostart = winsys::autostart_get();
+    // First start after G HUB: bring its settings over, once.
+    let imported = if !cfg.app.ghub_imported && crate::ghub::available() {
+        crate::ghub::import(&mut cfg).ok().inspect(|_| cfg.save())
+    } else {
+        None
+    };
     let hidden = hidden || cfg.app.start_minimized;
     let manual = cfg.app.active_profile.clone();
     let (view, tab) = match view.as_deref().and_then(|v| v.split_once('#')) {
@@ -628,12 +656,19 @@ pub fn run(hidden: bool, view: Option<String>) {
         toast_timer: Timer::default(),
         send_timer: Timer::default(),
         slow_timer: Timer::default(),
+        audio_timer: Timer::default(),
+        audio: RefCell::new(HashMap::new()),
+        audio_seen: Cell::new(None),
+        audio_page: Cell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     if let Some(t) = tab {
         app.st.borrow_mut().tabs.insert(view, t);
     }
     app.apply_windows();
+    if let Some(r) = imported {
+        app.balloon("Settings imported from G HUB", &r.join(" · "), Some("settings"));
+    }
     app.check_ghub();
     if app.st.borrow().ghub {
         tray::update(|s| s.balloon = Some(("G HUB is running".into(), "Quit G HUB so it doesn't fight Stipple over your devices.".into())));
@@ -704,6 +739,8 @@ impl App {
                 let ui = a.ui.borrow_mut().take();
                 drop(ui);
                 a.st.borrow_mut().editing = -1;
+                a.audio_timer.stop();
+                a.audio.borrow_mut().clear();
             })
         });
         Timer::single_shot(Duration::from_millis(600), winsys::trim_memory);
@@ -769,6 +806,7 @@ impl App {
         ui.on_hero_set(|v| with_app(|a| a.hero_set(v)));
         ui.on_hero_mode(|i| with_app(|a| a.hero_mode(i)));
         ui.on_stage_pick(|i| with_app(|a| a.dev_set("dpi.stage", Value::Int(i as i64))));
+        ui.on_stage_edit(|i, t| with_app(|a| a.stage_edit(i as usize, &t)));
         ui.on_key_pick(|i| with_app(|a| a.key_pick(i as usize)));
         ui.on_eq_set(|i, v| with_app(|a| a.eq_set(i as usize, v)));
         ui.on_eq_preset(|i| with_app(|a| a.eq_preset(i as usize)));
@@ -823,6 +861,28 @@ impl App {
         self.st.borrow_mut().balloon_view = view.map(String::from);
         let (t, b) = (title.to_string(), body.to_string());
         tray::update(move |s| s.balloon = Some((t, b)));
+    }
+
+    fn import_ghub(&self) {
+        let r = {
+            let mut c = self.cfg.lock().unwrap();
+            let r = crate::ghub::import(&mut c);
+            if r.is_ok() {
+                for d in self.reg.snapshot() {
+                    self.reg.send(&d.key, Cmd::Apply(c.device_settings(&d.key)));
+                }
+            }
+            r
+        };
+        self.st.borrow_mut().ghub_import = match &r {
+            Ok(lines) => format!("Imported into Default: {}.", lines.join(" · ")),
+            Err(e) => e.clone(),
+        };
+        if r.is_ok() {
+            self.schedule_save();
+            self.toast("Imported from G HUB");
+        }
+        self.refresh();
     }
 
     fn check_ghub(&self) {
@@ -1127,7 +1187,8 @@ impl App {
                     self.set_dev(&d, "dpi.stages", Value::List(s.iter().map(|&x| x as i64).collect()));
                 }
             }
-            "Sound" => self.set_dev(&d, "sidetone", Value::Int(v.round() as i64)),
+            "Sound" => self.set_volume(Flow::Render, v / 100.0),
+            "Microphone" => self.set_volume(Flow::Capture, v / 100.0),
             "Lighting" => {
                 if d.keyboard.is_some() {
                     self.set_dev(&d, "rgb.bright", Value::Int((v * 2.55).round() as i64));
@@ -1158,7 +1219,32 @@ impl App {
 
     fn hero_mode(&self, i: i32) {
         let Some(d) = self.cur_dev() else { return };
+        match self.cur_tab(&d) {
+            "Sound" => return self.set_mute(Flow::Render, i == 1),
+            "Microphone" => return self.set_mute(Flow::Capture, i == 1),
+            _ => {}
+        }
         self.st.borrow_mut().kb.entry(d.key.clone()).or_default().per_key = i == 1;
+        self.refresh();
+    }
+
+    /// A DPI typed into the active stage chip.
+    fn stage_edit(&self, i: usize, text: &str) {
+        let Some(d) = self.cur_dev() else { return };
+        let Some(m) = &d.mouse else { return };
+        let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+        let Ok(v) = digits.parse::<u32>() else {
+            return self.refresh(); // put the old value back
+        };
+        let step = m.step.max(1) as u32;
+        let v = ((v + step / 2) / step * step).clamp(m.min.max(1) as u32, m.max.max(1) as u32);
+        let mut s = m.stages.clone();
+        if let Some(x) = s.get_mut(i) {
+            *x = v as u16;
+        }
+        if v as u16 != m.stages.get(i).copied().unwrap_or(0) {
+            self.set_dev(&d, "dpi.stages", Value::List(s.iter().map(|&x| x as i64).collect()));
+        }
         self.refresh();
     }
 
@@ -1264,6 +1350,7 @@ impl App {
             "switch_toast" => self.app_set(|a| a.switch_toast = !a.switch_toast),
             "ghub_warning" => self.app_set(|a| a.ghub_warning = !a.ghub_warning),
             "check_updates" => self.app_set(|a| a.check_updates = !a.check_updates),
+            "auto_drivers" => self.app_set(|a| a.auto_drivers = !a.auto_drivers),
             "hidpp" | "via" => {
                 self.app_set(|a| if id == "hidpp" { a.hidpp = !a.hidpp } else { a.via = !a.via });
                 let _ = self.mgr.send(Msg::Reload);
@@ -1276,6 +1363,12 @@ impl App {
                 if let Some(d) = self.cur_dev() {
                     let on = d.keyboard.as_ref().and_then(|k| k.analog.as_ref()).map(|p| rt_on(&d, p)).unwrap_or(false);
                     self.set_dev(&d, "rt", Value::Bool(!on));
+                }
+            }
+            "voice" => {
+                if let Some(d) = self.cur_dev() {
+                    let on = d.headset.as_ref().and_then(|h| h.voice).unwrap_or(true);
+                    self.set_dev(&d, id, Value::Bool(!on));
                 }
             }
             _ => {}
@@ -1294,6 +1387,7 @@ impl App {
                 }
             }
             "rgb.speed" => self.dev_set(id, Value::Int((v * 2.55).round() as i64)),
+            "sidetone" => self.dev_set(id, Value::Int(v.round() as i64)),
             _ => {}
         }
     }
@@ -1386,6 +1480,10 @@ impl App {
             if let Some(a) = drv_hidpp::BUTTON_ACTIONS.get(i) {
                 self.dev_set(id, Value::Str(a.to_string()));
             }
+        } else if id.starts_with("key.") {
+            if let Some(a) = drv_hidpp::HEADSET_ACTIONS.get(i) {
+                self.dev_set(id, Value::Str(a.to_string()));
+            }
         } else if id == "rgb.effect" {
             self.dev_set(id, Value::Int(i as i64));
         }
@@ -1408,6 +1506,8 @@ impl App {
                     winsys::open(&u);
                 }
             }
+            "open.spatial" => winsys::open("ms-settings:sound"),
+            "ghub.import" => self.import_ghub(),
             "open.config" => {
                 let _ = std::fs::create_dir_all(crate::config::dir());
                 winsys::open(&crate::config::dir().display().to_string());
@@ -1453,6 +1553,40 @@ impl App {
         }
     }
 
+    /// A device Stipple has no file for was plugged in: look in the update
+    /// list right away (once a week per device), and updates_done installs
+    /// what it finds.
+    fn lookup_new_devices(&self, devs: &[DevState]) {
+        let mut want: Vec<String> = devs.iter().filter(|d| d.desc.is_none()).map(|d| format!("{:04X}:{:04X}", d.vid, d.pid)).collect();
+        want.extend(self.reg.plain.lock().unwrap().iter().map(|p| format!("{:04X}:{:04X}", p.vid, p.pid)));
+        if want.is_empty() {
+            return;
+        }
+        let now = winsys::now_secs();
+        let fresh = {
+            let mut c = self.cfg.lock().unwrap();
+            if !c.app.check_updates || !c.app.auto_drivers {
+                return;
+            }
+            let mut fresh = false;
+            for k in want {
+                if c.app.driver_lookups.get(&k).is_none_or(|&t| now.saturating_sub(t) > 7 * 86_400) {
+                    c.app.driver_lookups.insert(k, now);
+                    fresh = true;
+                }
+            }
+            fresh
+        };
+        if fresh {
+            self.schedule_save();
+            if self.st.borrow().checking {
+                self.st.borrow_mut().recheck = true;
+            } else {
+                self.check_updates(false);
+            }
+        }
+    }
+
     fn check_updates(&self, manual: bool) {
         let url = updates::source(&self.cfg.lock().unwrap().app.update_url).to_string();
         {
@@ -1461,6 +1595,7 @@ impl App {
                 return;
             }
             st.checking = true;
+            st.recheck = false;
         }
         // every connected device: firmware checks, and device files for hardware without one
         let mut devices: Vec<(String, String, String)> = self.reg.snapshot().iter().map(|d| (format!("{:04X}:{:04X}", d.vid, d.pid), d.name.clone(), d.firmware.clone())).collect();
@@ -1485,10 +1620,24 @@ impl App {
 
     fn updates_done(&self, r: Result<updates::Found, String>, manual: bool) {
         self.st.borrow_mut().checking = false;
+        if std::mem::take(&mut self.st.borrow_mut().recheck) {
+            // a device arrived while this check ran
+            self.check_updates(false);
+        }
         match r {
-            Ok(f) => {
-                self.cfg.lock().unwrap().app.last_update_check = winsys::now_secs();
+            Ok(mut f) => {
+                let auto = {
+                    let mut c = self.cfg.lock().unwrap();
+                    c.app.last_update_check = winsys::now_secs();
+                    c.app.auto_drivers
+                };
                 self.schedule_save();
+                // device files go in by themselves; the rest is announced
+                if auto {
+                    for (d, name, _) in std::mem::take(&mut f.drivers) {
+                        self.install_now(d, name, true);
+                    }
+                }
                 let mut lines = Vec::new();
                 if let Some(a) = &f.app {
                     lines.push(format!("Stipple {}", a.version));
@@ -1530,7 +1679,15 @@ impl App {
 
     fn install_driver(&self, i: usize) {
         let Some((d, name, _)) = self.st.borrow().found.as_ref().and_then(|f| f.drivers.get(i).cloned()) else { return };
-        self.toast(format!("Installing {name} driver…"));
+        self.install_now(d, name, false);
+    }
+
+    /// Downloads, checks and installs one device file; `auto` when nobody
+    /// clicked Install (a new device, or an update to an installed file).
+    fn install_now(&self, d: updates::Driver, name: String, auto: bool) {
+        if !auto {
+            self.toast(format!("Installing {name} driver…"));
+        }
         std::thread::Builder::new()
             .name("install".into())
             .spawn(move || {
@@ -1550,8 +1707,13 @@ impl App {
                                     }
                                 }
                                 let _ = a.mgr.send(Msg::Reload);
-                                a.toast(format!("{name} driver v{} installed", d.version));
+                                if auto {
+                                    a.balloon("Device file installed", &format!("{name}: driver v{} from the update list", d.version), None);
+                                } else {
+                                    a.toast(format!("{name} driver v{} installed", d.version));
+                                }
                             }
+                            Err(e) if auto => a.balloon("Device file not installed", &format!("{name}: {e}"), Some("settings")),
                             Err(e) => a.toast(e),
                         }
                     })
@@ -1568,10 +1730,69 @@ impl App {
             self.schedule_save();
         }
         self.alerts(&devs);
+        self.lookup_new_devices(&devs);
         self.tray_state(&devs);
         let Some(ui) = self.ui() else { return };
+        self.audio_page.set(None);
         let page = self.build(&devs);
         self.render(&ui, &devs, page);
+        // follow volume changes made elsewhere (headset wheel, Windows flyout)
+        // only while a sound page is on screen
+        let on = self.audio_page.get().is_some();
+        if on && !self.audio_timer.running() {
+            self.audio_timer.start(TimerMode::Repeated, Duration::from_secs(1), || with_app(|a| a.audio_tick()));
+        } else if !on && self.audio_timer.running() {
+            self.audio_timer.stop();
+        }
+    }
+
+    // ---------- Windows audio ----------
+
+    /// Runs `f` on the Windows sound endpoint of headset `d`. A stale endpoint
+    /// (unplugged, driver reset) is dropped and looked up again next time.
+    fn with_endpoint<R>(&self, d: &DevState, flow: Flow, f: impl FnOnce(&audio::Endpoint) -> Option<R>) -> Option<R> {
+        let key = (d.key.clone(), flow);
+        let mut m = self.audio.borrow_mut();
+        if !m.contains_key(&key) {
+            let e = audio::find(flow, &audio::hint(&d.name))?;
+            m.insert(key.clone(), e);
+        }
+        let r = f(m.get(&key)?);
+        if r.is_none() {
+            m.remove(&key);
+        }
+        r
+    }
+
+    /// (endpoint name, volume 0..1, muted)
+    fn audio_now(&self, d: &DevState, flow: Flow) -> Option<(String, f32, bool)> {
+        self.with_endpoint(d, flow, |e| Some((e.name.clone(), e.volume()?, e.muted()?)))
+    }
+
+    fn audio_tick(&self) {
+        let (Some(flow), Some(d)) = (self.audio_page.get(), self.cur_dev()) else { return };
+        let now = self.audio_now(&d, flow).map(|a| ((a.1 * 100.0).round(), a.2));
+        if now != self.audio_seen.get() {
+            self.refresh();
+        }
+    }
+
+    fn set_volume(&self, flow: Flow, v: f32) {
+        let Some(d) = self.cur_dev() else { return };
+        self.with_endpoint(&d, flow, |e| {
+            // moving the slider unmutes, like Windows' own volume flyout
+            if v > 0.0 && e.muted() == Some(true) {
+                e.set_muted(false);
+            }
+            e.set_volume(v).then_some(())
+        });
+        self.refresh();
+    }
+
+    fn set_mute(&self, flow: Flow, on: bool) {
+        let Some(d) = self.cur_dev() else { return };
+        self.with_endpoint(&d, flow, |e| e.set_muted(on).then_some(()));
+        self.refresh();
     }
 
     fn alerts(&self, devs: &[DevState]) {
@@ -1709,7 +1930,7 @@ impl App {
                 scale: cached(&self.lists.s, "hero.scale", h.scale.iter().map(ss).collect()),
                 modes: cached(&self.lists.s, "hero.modes", h.modes.iter().map(ss).collect()),
                 mode: h.mode,
-                warn: false,
+                warn: h.warn,
                 text: SharedString::new(),
             },
             None => HeroData::default(),
@@ -1718,6 +1939,7 @@ impl App {
         sync(&self.m.stages, p.stages.iter().map(ss).collect());
         put!(ui, get_stage, set_stage, p.stage);
         put!(ui, get_stage_note, set_stage_note, ss(&p.stage_note));
+        put!(ui, get_stage_editable, set_stage_editable, p.stage_editable);
         sync(&self.m.dots, p.dots);
 
         // equalizer
@@ -1839,6 +2061,7 @@ impl App {
             "Sensitivity" => self.tab_sensitivity(d, p),
             "Buttons" => self.tab_buttons(d, p),
             "Sound" => self.tab_sound(d, p),
+            "Microphone" => self.tab_microphone(d, p),
             "Actuation" => self.tab_actuation(st, d, p, &pal),
             "Keymap" => self.tab_keymap(st, d, p, &pal),
             "Lighting" => self.tab_lighting(d, p),
@@ -1872,8 +2095,16 @@ impl App {
         });
         p.stages = m.stages.iter().map(|s| s.to_string()).collect();
         p.stage = m.stage as i32;
+        p.stage_editable = live;
         let dpi_btn = m.buttons.iter().any(|b| b.1.starts_with("DPI"));
-        p.stage_note = if dpi_btn { "The DPI button cycles through these.".into() } else { String::new() };
+        let mut note = Vec::new();
+        if live {
+            note.push("Click the active stage again to type a value.");
+        }
+        if dpi_btn {
+            note.push("The DPI button cycles through these.");
+        }
+        p.stage_note = note.join(" ");
         let mut rows = vec![Row::seg("dpi.count", "Stages", "How many steps the DPI button goes through.", (1..=5).map(|n| n.to_string()).collect(), m.stages.len() as i32 - 1).mono()];
         if !m.rates.is_empty() {
             let sel = m.rates.iter().position(|&r| r == m.rate).map(|i| i as i32).unwrap_or(-1);
@@ -1889,6 +2120,9 @@ impl App {
     }
 
     fn tab_buttons(&self, d: &DevState, p: &mut Page) {
+        if let Some(h) = &d.headset {
+            return self.tab_headset_buttons(d, h, p);
+        }
         let Some(m) = &d.mouse else { return };
         let actions: Vec<String> = strs(&drv_hidpp::BUTTON_ACTIONS);
         let mut rows = Vec::new();
@@ -1911,23 +2145,58 @@ impl App {
         p.sections.push((String::new(), rows));
     }
 
+    fn tab_headset_buttons(&self, d: &DevState, h: &crate::devices::Headset, p: &mut Page) {
+        let actions: Vec<String> = strs(&drv_hidpp::HEADSET_ACTIONS);
+        let mut rows = Vec::new();
+        for (i, (name, action)) in h.keys.iter().enumerate() {
+            let sel = drv_hidpp::HEADSET_ACTIONS.iter().position(|a| a == action).map(|x| x as i32).unwrap_or(0);
+            rows.push(Row::select(&format!("key.{}", i + 1), name, "", actions.clone(), sel).enabled(d.online));
+        }
+        if let Some(v) = h.voice {
+            rows.push(Row::toggle("voice", "Mute tones and battery warning", "Two tones when the mic goes off (high, low) or back on (low, high), like G HUB, and a spoken warning under 5 % battery. The battery level button always speaks.", v).enabled(d.online));
+        }
+        rows.push(Row::note("", "The headset hands these buttons over together, so Stipple runs all of them while it runs. Quit it and they go back to what the headset does on its own."));
+        p.sections.push((String::new(), rows));
+    }
+
+    /// The big Windows volume (or mic level) slider with its mute switch.
+    /// Returns false when Windows has no sound device for this headset.
+    fn audio_hero(&self, d: &DevState, flow: Flow, label: &str, p: &mut Page) -> bool {
+        self.audio_page.set(Some(flow));
+        let Some((name, vol, muted)) = self.audio_now(d, flow) else {
+            self.audio_seen.set(None);
+            return false;
+        };
+        let v = (vol * 100.0).round();
+        self.audio_seen.set(Some((v, muted)));
+        p.hero = Some(Hero {
+            label: label.into(),
+            value: v,
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            unit: "%".into(),
+            note: name,
+            interactive: true,
+            dots: 41,
+            scale: strs(&["0", "25", "50", "75", "100"]),
+            modes: strs(&["On", "Muted"]),
+            mode: muted as i32,
+            warn: muted,
+            ..Default::default()
+        });
+        true
+    }
+
     fn tab_sound(&self, d: &DevState, p: &mut Page) {
         let Some(h) = &d.headset else { return };
-        if let Some(s) = h.sidetone {
-            p.hero = Some(Hero {
-                label: "Sidetone".into(),
-                value: s as f32,
-                min: 0.0,
-                max: 100.0,
-                step: 1.0,
-                decimals: 0,
-                unit: "%".into(),
-                note: "How much of your own voice you hear".into(),
-                interactive: d.online,
-                dots: 41,
-                scale: strs(&["0", "25", "50", "75", "100"]),
-                ..Default::default()
-            });
+        let mut rows = Vec::new();
+        if !self.audio_hero(d, Flow::Render, "Volume", p) {
+            rows.push(Row::note("No Windows sound device for this headset", "Volume shows up here once Windows lists it, usually as soon as the receiver is plugged in."));
+        }
+        rows.push(Row::button("open.spatial", "Surround", "G HUB's DTS Headphone:X and Blue VO!CE run inside Logitech's own audio driver, so they stay with G HUB. Windows Sonic for Headphones is the surround Windows has built in: pick the headset, then Spatial audio.", "Open", false));
+        if !rows.is_empty() {
+            p.sections.push((String::new(), rows));
         }
         if let Some(eq) = &h.eq {
             let max = eq.max.max(1) as f32;
@@ -1946,6 +2215,18 @@ impl App {
                 note: format!("Equalizer · ±{} dB, kept on the headset", eq.max),
             });
         }
+    }
+
+    fn tab_microphone(&self, d: &DevState, p: &mut Page) {
+        let Some(h) = &d.headset else { return };
+        let mut rows = Vec::new();
+        if !self.audio_hero(d, Flow::Capture, "Microphone level", p) {
+            rows.push(Row::note("No Windows microphone for this headset", "The level shows up here once Windows lists it."));
+        }
+        if let Some(s) = h.sidetone {
+            rows.push(Row::range("sidetone", "Sidetone", "How much of your own voice you hear in the headset.", s as f32, 0.0, 100.0, 1.0, 0, " %").enabled(d.online));
+        }
+        p.sections.push((String::new(), rows));
     }
 
     fn tab_lighting(&self, d: &DevState, p: &mut Page) {
@@ -1997,7 +2278,7 @@ impl App {
             interactive: d.online,
             dots: 41,
             scale: strs(&["0", "25", "50", "75", "100"]),
-            note: if l.effect.is_empty() { "Pick an effect to take over the lighting".into() } else { String::new() },
+            note: if l.effect.is_empty() { "Showing the device's own effect".into() } else { String::new() },
             ..Default::default()
         });
         let c = rgb(u32::from_be_bytes([0, l.color[0], l.color[1], l.color[2]]));
@@ -2307,8 +2588,13 @@ impl App {
                 Row::toggle("ghub_warning", "Warn when G HUB is running", "", a.ghub_warning),
             ],
         ));
+        if crate::ghub::available() {
+            let sub = if st.ghub_import.is_empty() { "Copies DPI, polling rate, buttons, lighting and equalizer from G HUB's current profile into Default. G HUB is left as it is.".to_string() } else { st.ghub_import.clone() };
+            p.sections.push(("G HUB".into(), vec![Row::button("ghub.import", "Import settings", &sub, "Import", false)]));
+        }
         let mut up = vec![
             Row::toggle("check_updates", "Check for updates", "Once a day. Only the list of versions is downloaded; nothing is sent about you or your devices.", a.check_updates),
+            Row::toggle("auto_drivers", "Install device files by themselves", "When you plug in something Stipple has no file for, it looks in the list right away and installs a match (checked against its SHA-256). Newer versions of installed files go in the same way.", a.auto_drivers).enabled(a.check_updates),
             Row::field("update_url", "Update source", "Empty uses the official list on GitHub. Turn the check off to never go online.", &a.update_url, "github.com/Yassan01/stipple"),
         ];
         let last = if st.checking {

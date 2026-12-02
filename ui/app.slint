@@ -597,6 +597,8 @@ export component MainWindow inherits Window {
     in property <[string]> stages;
     in property <int> stage;
     in property <string> stage-note;
+    in property <bool> stage-editable;
+    in-out property <int> stage-editing: -1;
     in property <[LightDot]> light-dots;
     in property <EqData> eq;
     in property <KbData> kb;
@@ -615,6 +617,7 @@ export component MainWindow inherits Window {
     callback hero-set(float);
     callback hero-mode(int);
     callback stage-pick(int);
+    callback stage-edit(int, string);
     callback key-pick(int);
     callback eq-set(int, float);
     callback eq-preset(int);
@@ -920,27 +923,38 @@ export component MainWindow inherits Window {
         // ---------- main ----------
         VerticalLayout {
             horizontal-stretch: 1;
+            // The column is 1000px wide whatever the page holds (so the header
+            // doesn't move between tabs), narrower when the window is, and
+            // sits in the middle; the side spacers take what is left.
             HorizontalLayout {
                 height: 52px;
                 padding-left: 44px;
-                spacing: 8px;
-                alignment: start;
-                Text {
-                    text: root.crumb-a;
-                    vertical-alignment: center;
-                    color: Theme.muted;
+                padding-right: 44px;
+                Rectangle { horizontal-stretch: 1; }
+                HorizontalLayout {
+                    max-width: 1000px;
+                    preferred-width: 1000px;
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+                    Text {
+                        text: root.crumb-a;
+                        vertical-alignment: center;
+                        color: Theme.muted;
+                    }
+                    Text {
+                        text: "/";
+                        vertical-alignment: center;
+                        color: Theme.line2;
+                    }
+                    Text {
+                        text: root.crumb-b;
+                        vertical-alignment: center;
+                        color: Theme.text2;
+                        overflow: elide;
+                    }
                 }
-                Text {
-                    text: "/";
-                    vertical-alignment: center;
-                    color: Theme.line2;
-                }
-                Text {
-                    text: root.crumb-b;
-                    vertical-alignment: center;
-                    color: Theme.text2;
-                    overflow: elide;
-                }
+                Rectangle { horizontal-stretch: 1; }
             }
             Rectangle {
                 vertical-stretch: 1;
@@ -950,8 +964,10 @@ export component MainWindow inherits Window {
                     body := HorizontalLayout {
                         padding-left: 44px;
                         padding-right: 44px;
+                        Rectangle { horizontal-stretch: 1; }
                         VerticalLayout {
                             max-width: 1000px;
+                            preferred-width: 1000px;
                             horizontal-stretch: 1;
                             padding-top: 28px;
                             padding-bottom: 72px;
@@ -1170,24 +1186,61 @@ export component MainWindow inherits Window {
                                     padding-top: 10px;
                                     spacing: 8px;
                                     alignment: start;
+                                    // Click a stage to use it; click the active one
+                                    // again to type a value.
                                     for s[i] in root.stages : sc := Clickable {
+                                        property <bool> editing: root.stage-editing == i;
                                         min-width: 76px;
                                         height: 44px;
                                         border-radius: 10px;
                                         border-width: 1px;
                                         border-color: i == root.stage ? Theme.accent : Theme.line2;
-                                        background: i == root.stage ? Theme.accent : (sc.hover ? Theme.surface : transparent);
-                                        clicked => { root.stage-pick(i); }
+                                        background: sc.editing ? Theme.surface : (i == root.stage ? Theme.accent : (sc.hover ? Theme.surface : transparent));
+                                        clicked => {
+                                            if i == root.stage && root.stage-editable {
+                                                root.stage-editing = i;
+                                            } else {
+                                                root.stage-editing = -1;
+                                                root.stage-pick(i);
+                                            }
+                                        }
                                         HorizontalLayout {
                                             padding-left: 14px;
                                             padding-right: 14px;
-                                            Text {
+                                            if !sc.editing : Text {
                                                 text: s;
                                                 vertical-alignment: center;
                                                 horizontal-alignment: center;
                                                 font-family: Theme.mono;
                                                 font-size: 13px;
                                                 color: i == root.stage ? Theme.accent-fg : Theme.text2;
+                                            }
+                                            if sc.editing : ti := TextInput {
+                                                text: s;
+                                                min-width: 48px;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: center;
+                                                font-family: Theme.mono;
+                                                font-size: 13px;
+                                                color: Theme.text;
+                                                selection-background-color: Theme.line2;
+                                                selection-foreground-color: Theme.text;
+                                                input-type: number;
+                                                single-line: true;
+                                                init => {
+                                                    self.focus();
+                                                    self.select-all();
+                                                }
+                                                accepted => {
+                                                    root.stage-edit(i, self.text);
+                                                    root.stage-editing = -1;
+                                                }
+                                                changed has-focus => {
+                                                    if !self.has-focus && root.stage-editing == i {
+                                                        root.stage-edit(i, self.text);
+                                                        root.stage-editing = -1;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1633,6 +1686,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                 }
                 // scroll indicator

@@ -13,6 +13,15 @@ use std::time::{Duration, Instant};
 const EFFECTS: [(&str, u16); 4] = [("Off", 0x0000), ("Static", 0x0001), ("Breathe", 0x000A), ("Cycle", 0x0003)];
 const SPY: u16 = 0x8110;
 const WIRELESS_STATUS: u16 = 0x1D4B;
+/// G-keys. On headsets (G733, G535…) a short press of the power button is
+/// one; diverted, it arrives here instead of being dropped, which is how
+/// G HUB knows to read out the battery level.
+const GKEYS: u16 = 0x8010;
+
+/// What a headset button (G-key) can do. They are always handled by Stipple:
+/// G-keys are handed over all at once, so the mute button has to be done here
+/// too, by muting the microphone in Windows, which is what G HUB does.
+pub const HEADSET_ACTIONS: [&str; 9] = ["Mic mute", "Battery level", "Play / pause", "Next track", "Previous track", "Volume up", "Volume down", "Mute sound", "Nothing"];
 
 pub const BUTTON_ACTIONS: [&str; 15] = [
     "Default", "Middle click", "Back", "Forward", "DPI cycle", "DPI up", "DPI down", "DPI shift (hold)",
@@ -39,6 +48,10 @@ struct Dev {
     next_poll: Instant,
     inited: bool,
     onboard_stages: Option<(Vec<u16>, usize)>,
+    gkeys_on: bool,
+    gkey_mask: u16,
+    last_say: Option<Instant>,
+    last_warn: Option<Instant>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -74,6 +87,10 @@ pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, r
         next_poll: Instant::now(),
         inited: false,
         onboard_stages: None,
+        gkeys_on: false,
+        gkey_mask: 0,
+        last_say: None,
+        last_warn: None,
     };
     d.init();
     loop {
@@ -154,6 +171,8 @@ impl Dev {
         };
         self.st.online = true;
         self.st.status.clear();
+        // a device that slept or reconnected has forgotten who controls its LEDs
+        self.led_taken = false;
         if self.st.desc.as_ref().and_then(|d| d.name.as_ref()).is_none() {
             if let Ok(n) = self.h.name() {
                 self.st.name = n;
@@ -217,6 +236,12 @@ impl Dev {
             }
             if self.h.has(feat::EQUALIZER) {
                 hs.eq = self.read_eq();
+            }
+            if self.h.has(GKEYS) {
+                let n = self.h.call(GKEYS, 0, &[]).map(|r| r[0]).unwrap_or(0).min(8) as usize;
+                let names = self.st.desc.as_ref().map(|d| d.keys.clone()).unwrap_or_default();
+                hs.keys = (0..n).map(|i| (names.get(i).cloned().unwrap_or_else(|| format!("G{}", i + 1)), String::new())).collect();
+                hs.voice = Some(true);
             }
             self.st.headset = Some(hs);
         }
@@ -360,6 +385,9 @@ impl Dev {
         if let Some(l) = &mut self.st.light {
             if let Some(e) = w.get("light.effect").and_then(|v| v.str()) {
                 l.effect = e.into();
+            } else if w.contains_key("light.bright") || w.contains_key("light.color") {
+                // a brightness or color on its own means a steady light
+                l.effect = "Static".into();
             }
             if let Some(c) = w.get("light.color").and_then(|v| v.str()) {
                 l.color = parse_color(c);
@@ -368,9 +396,21 @@ impl Dev {
                 l.bright = b.clamp(0, 100) as u8;
             }
         }
+        let desc = self.st.desc.clone();
         if let Some(hs) = &mut self.st.headset {
             if let Some(s) = w.get("sidetone").and_then(|v| v.int()) {
                 hs.sidetone = Some(s.clamp(0, 100) as u8);
+            }
+            for (i, k) in hs.keys.iter_mut().enumerate() {
+                k.1 = w
+                    .get(&format!("key.{}", i + 1))
+                    .and_then(|v| v.str())
+                    .filter(|a| HEADSET_ACTIONS.contains(a))
+                    .map(String::from)
+                    .unwrap_or_else(|| default_key(desc.as_deref(), i).into());
+            }
+            if hs.voice.is_some() {
+                hs.voice = Some(w.get("voice").and_then(|v| v.bool()).unwrap_or(true));
             }
             if let Some(eq) = &mut hs.eq {
                 if let Some(g) = w.get("eq").and_then(|v| v.list()) {
@@ -439,9 +479,69 @@ impl Dev {
         if self.want.contains_key("eq") {
             self.apply_eq();
         }
+        self.apply_gkeys();
         if self.want.keys().any(|k| k.starts_with("light.")) {
             self.apply_light();
         }
+    }
+
+    /// Take the headset's G-keys (mute and power button). The device only
+    /// hands them over all together, so from here on Stipple does what each
+    /// one does; shutdown() gives them back.
+    fn apply_gkeys(&mut self) {
+        if self.st.headset.as_ref().is_none_or(|h| h.keys.is_empty()) {
+            return;
+        }
+        if self.h.call(GKEYS, 2, &[1]).is_ok() {
+            self.gkeys_on = true;
+            self.gkey_mask = 0;
+        }
+    }
+
+    /// A headset button was pressed.
+    fn gkey(&mut self, i: usize) {
+        let Some(hs) = &self.st.headset else { return };
+        let Some((_, action)) = hs.keys.get(i) else { return };
+        let speak = hs.voice == Some(true);
+        let hint = crate::audio::hint(&self.st.name);
+        use crate::winsys::media;
+        match action.as_str() {
+            "Mic mute" => crate::audio::toggle_mic(hint, speak),
+            "Battery level" => self.announce(),
+            "Play / pause" => media(0xB3),
+            "Next track" => media(0xB0),
+            "Previous track" => media(0xB1),
+            "Volume up" => media(0xAF),
+            "Volume down" => media(0xAE),
+            "Mute sound" => media(0xAD),
+            _ => {}
+        }
+    }
+
+    /// Reads the battery out loud, like G HUB does on a power-button press.
+    fn announce(&mut self) {
+        if self.last_say.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        self.last_say = Some(Instant::now());
+        if self.read_battery() {
+            self.publish();
+        }
+        let Some(b) = self.st.battery else { return };
+        crate::audio::prompt(crate::audio::Prompt::Battery(b.pct), crate::audio::hint(&self.st.name));
+    }
+
+    /// G HUB's automatic warning: under 5 %, not charging, every 15 minutes.
+    fn battery_warning(&mut self) {
+        let Some(b) = self.st.battery else { return };
+        if self.st.headset.as_ref().is_none_or(|h| h.voice != Some(true)) || b.charging || b.pct > 5 {
+            return;
+        }
+        if self.last_warn.is_some_and(|t| t.elapsed() < Duration::from_secs(15 * 60)) {
+            return;
+        }
+        self.last_warn = Some(Instant::now());
+        crate::audio::prompt(crate::audio::Prompt::BatteryLow, crate::audio::hint(&self.st.name));
     }
 
     fn apply_dpi(&mut self) {
@@ -508,10 +608,12 @@ impl Dev {
         let Some((f, zones)) = &self.led else { return };
         let f = *f;
         let Some(&(_, id)) = EFFECTS.iter().find(|(n, _)| *n == l.effect) else { return };
-        if f == feat::RGB_EFFECTS && !self.led_taken {
-            // take LED control from the onboard profile, like G HUB does
-            let _ = self.h.call(f, 5, &[1, 3, 5]);
-            self.led_taken = true;
+        if !self.led_taken {
+            // Take LED control from the device first; until then it ignores
+            // effect writes. 0x8071: SetSWControl(mode 3, flags 5), as G HUB
+            // sends it. 0x8070: LED control = software.
+            let ok = if f == feat::RGB_EFFECTS { self.h.call(f, 5, &[1, 3, 5]) } else { self.h.call(f, 8, &[1]) };
+            self.led_taken = ok.is_ok();
         }
         let b = l.bright.min(100);
         let sc = |c: u8| ((c as u16 * b as u16) / 100) as u8;
@@ -531,10 +633,15 @@ impl Dev {
         }
         let zl: Vec<(u8, u8)> = zones.iter().filter_map(|z| z.effects.iter().find(|e| e.1 == id).map(|e| (z.index, e.0))).collect();
         for (zi, ei) in zl {
+            // [zone, effect index, 10 params] (+ 0x8071's trailing 0x01)
             let mut p = vec![zi, ei];
             p.extend_from_slice(&params);
-            p.push(0); // volatile: don't wear out flash on every slider step
-            let func = if f == feat::COLOR_LED_EFFECTS { 3 } else { 1 };
+            let func = if f == feat::COLOR_LED_EFFECTS {
+                3
+            } else {
+                p.push(1);
+                1
+            };
             let _ = self.h.call(f, func, &p);
         }
     }
@@ -550,6 +657,7 @@ impl Dev {
             if self.st.battery != before {
                 self.publish();
             }
+            self.battery_warning();
         } else {
             self.offline("Asleep or switched off");
         }
@@ -560,6 +668,7 @@ impl Dev {
         let bat = [feat::BATTERY_VOLTAGE, feat::ADC_MEASUREMENT, feat::BATTERY_STATUS, feat::UNIFIED_BATTERY].map(|f| self.h.feature(f).unwrap_or(0));
         let spy = if self.h.has(SPY) { self.h.feature(SPY).unwrap_or(0) } else { 0 };
         let ws = if self.h.has(WIRELESS_STATUS) { self.h.feature(WIRELESS_STATUS).unwrap_or(0) } else { 0 };
+        let gk = if self.gkeys_on { self.h.feature(GKEYS).unwrap_or(0) } else { 0 };
         for r in reps {
             if r.len() < 7 || r[1] != self.h.idx {
                 continue;
@@ -584,6 +693,14 @@ impl Dev {
             let f = r[2];
             if f == spy && spy != 0 {
                 self.buttons(u16::from_be_bytes([r[4], r[5]]));
+            } else if f == gk && gk != 0 && r[3] >> 4 == 0 {
+                // G-key event: bitmap of keys held down, key 1 = bit 0
+                let mask = u16::from_le_bytes([r[4], r[5]]);
+                let pressed = mask & !self.gkey_mask;
+                self.gkey_mask = mask;
+                for i in (0..16).filter(|i| pressed & (1 << i) != 0) {
+                    self.gkey(i);
+                }
             } else if f == ws && ws != 0 {
                 // the device reconnected and may have forgotten host settings
                 self.inited = false;
@@ -591,6 +708,7 @@ impl Dev {
             } else if bat.contains(&f) {
                 if self.read_battery() {
                     self.publish();
+                    self.battery_warning();
                 }
             }
         }
@@ -662,12 +780,32 @@ impl Dev {
             let id: Vec<u8> = (1..=n as u8).collect();
             let _ = self.h.call(SPY, 4, &id);
         }
+        if self.gkeys_on {
+            let _ = self.h.call(GKEYS, 2, &[0]);
+        }
+        // Lighting goes back to the device's own effect.
+        if self.led_taken {
+            if let Some((f, _)) = &self.led {
+                let _ = if *f == feat::RGB_EFFECTS { self.h.call(*f, 5, &[1, 0, 0]) } else { self.h.call(*f, 8, &[0]) };
+            }
+        }
         // Hand the mouse back to its onboard profile so every button and the
         // DPI button keep working without Stipple.
         if self.st.mouse.is_some() && self.software() && self.h.has(feat::ONBOARD_PROFILES) {
             let _ = self.h.set_onboard_mode(1);
         }
     }
+}
+
+/// What headset button `i` does unless the user picked something else: the
+/// device file says, else G HUB's defaults (G1 mute, G2 battery).
+pub fn default_key(desc: Option<&Descriptor>, i: usize) -> &'static str {
+    let named = desc.and_then(|d| d.key_actions.get(i)).map(|s| s.as_str()).unwrap_or("");
+    HEADSET_ACTIONS.iter().find(|a| **a == named).copied().unwrap_or(match i {
+        0 => "Mic mute",
+        1 => "Battery level",
+        _ => "Nothing",
+    })
 }
 
 pub fn default_action(i: usize) -> &'static str {

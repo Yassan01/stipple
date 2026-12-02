@@ -74,6 +74,14 @@ pub struct App {
     pub update_url: String,
     pub last_update_check: u64,
     pub active_profile: String,
+    /// G HUB's settings were copied in once (at the first start that found them).
+    pub ghub_imported: bool,
+    /// Install device files without asking: for a newly plugged-in device and
+    /// for newer versions of installed ones.
+    pub auto_drivers: bool,
+    /// VID:PID → when the update list was last searched for a file for it, so
+    /// a device nobody has written a file for is looked up once a week.
+    pub driver_lookups: BTreeMap<String, u64>,
 }
 
 impl Default for App {
@@ -97,6 +105,9 @@ impl Default for App {
             update_url: String::new(),
             last_update_check: 0,
             active_profile: "Default".into(),
+            ghub_imported: false,
+            auto_drivers: true,
+            driver_lookups: BTreeMap::new(),
         }
     }
 }

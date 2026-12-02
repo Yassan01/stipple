@@ -1,8 +1,11 @@
 id = "logitech-g733"
-version = 1
+version = 2
 match = ["046D:0AB5"]
 name = "G733"
 kind = "headset"
 link = "Wireless"
 firmware = "https://support.logi.com/hc/en-us/articles/360059641133"
 zones = ["Logo", "Strip"]
+# G-keys, as G HUB numbers them: G1 is the mic mute button, G2 the power button
+keys = ["Mute button", "Power button"]
+key_actions = ["Mic mute", "Battery level"]
