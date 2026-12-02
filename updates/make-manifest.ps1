@@ -4,9 +4,9 @@
 #
 #   powershell -ExecutionPolicy Bypass -File updates\make-manifest.ps1
 #
-# While the repository is private, GitHub won't serve these files without a
-# login. -Local writes updates\local.toml instead, pointing at this checkout;
-# paste the file:/// address it prints into Settings > Updates > Update source.
+# To try a list before pushing it, -Local writes updates\local.toml instead,
+# pointing at this checkout; paste the file:/// address it prints into
+# Settings > Updates > Update source.
 param([switch]$Local)
 $ErrorActionPreference = "Stop"
 $repo = "Yassan01/stipple"

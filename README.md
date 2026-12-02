@@ -79,9 +79,8 @@ Stipple offline, or put another address (`https://` or `file:///`) in
 3. Commit and push. Check what clients will see with
    `stipple --check-updates` (it downloads every device file and verifies it).
 
-While the repository is private, GitHub only serves these files to a logged-in
-user, so the check gets a 404. To test, run `make-manifest.ps1 -Local` and paste
-the `file:///` address it prints into *Update source*.
+To try a list before pushing it, run `make-manifest.ps1 -Local` and paste the
+`file:///` address it prints into *Update source*.
 
 ## Build
 
@@ -112,6 +111,11 @@ Not done yet: saving DPI/buttons into the mouse's onboard memory (settings
 apply while Stipple runs), DKS / mod-tap on the keyboard, Windows Dynamic
 Lighting, per-app audio, and an icon embedded in the `.exe` (the window and
 tray icons are drawn at runtime).
+
+## License
+
+Stipple is licensed under either of [MIT](LICENSE-MIT) or
+[Apache 2.0](LICENSE-APACHE), at your option.
 
 Built with [Slint](https://slint.dev) under its royalty-free desktop license
 (attribution is shown in *Settings › About*).
