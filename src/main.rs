@@ -81,6 +81,11 @@ fn main() {
         print!("{}", audio::clip_report(args.get(i + 1).map(std::path::Path::new)));
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--viacall") {
+        winsys::attach_console();
+        print!("{}", probe::via_call(&args[i + 1..]));
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--call") {
         winsys::attach_console();
         print!("{}", probe::call(&args[i + 1..]));

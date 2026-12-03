@@ -24,6 +24,8 @@ const ACCENTS: [(&str, u32, u32); 5] = [("mono", 0, 0), ("blue", 0x7AA2FF, 0x2F5
 const THEMES: [(&str, &str); 3] = [("dark", "Dark"), ("light", "Light"), ("system", "System")];
 const DOTS: [(&str, &str, f32); 3] = [("faint", "Faint", 0.13), ("visible", "Visible", 0.24), ("off", "Off", 0.0)];
 const LOGI_COLORS: [u32; 10] = [0xFFFFFF, 0xFF3B30, 0xFF9500, 0xFFCC00, 0x34C759, 0x00C7BE, 0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF2D55];
+/// What the lighting summary calls each of them
+const LOGI_COLOR_NAMES: [&str; 10] = ["white", "red", "orange", "yellow", "green", "teal", "blue", "indigo", "purple", "pink"];
 /// (hue, saturation) on QMK's 0–255 scale
 const KB_COLORS: [(u8, u8); 9] = [(0, 0), (0, 255), (21, 255), (43, 255), (85, 255), (128, 255), (170, 255), (191, 255), (234, 255)];
 const EQ_PRESETS: [(&str, [i8; 10]); 4] = [
@@ -367,6 +369,8 @@ struct UiState {
     view: String,
     tabs: HashMap<String, usize>,
     kb: HashMap<String, KbUi>,
+    /// the lighting zone each device's Lighting tab edits: 0 all, n zone n
+    light_zone: HashMap<String, usize>,
     editing: i32,
     edit_name: String,
     edit_apps: String,
@@ -524,6 +528,12 @@ fn ago(secs: u64) -> String {
     }
 }
 
+/// "red" for a color from the palette, else "#RRGGBB".
+fn color_name(c: [u8; 3]) -> String {
+    let v = u32::from_be_bytes([0, c[0], c[1], c[2]]);
+    LOGI_COLORS.iter().position(|&x| x == v).map(|i| LOGI_COLOR_NAMES[i].to_string()).unwrap_or_else(|| format!("#{}", hex(c)))
+}
+
 fn hex(c: [u8; 3]) -> String {
     format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
@@ -624,12 +634,19 @@ fn dev_value(d: &DevState, k: &str) -> Option<Value> {
             return m.buttons.get(n.wrapping_sub(1)).map(|b| Value::Str(b.1.clone()));
         }
     }
-    if let Some(l) = &d.light {
-        match k {
-            "light.effect" if !l.effect.is_empty() => return Some(Value::Str(l.effect.clone())),
-            "light.color" => return Some(Value::Str(hex(l.color))),
-            "light.bright" => return Some(Value::Int(l.bright as i64)),
-            _ => {}
+    if let (Some(l), Some(rest)) = (&d.light, k.strip_prefix("light.")) {
+        // "light.2.color" is zone 2's; "light.color" is read from zone 1
+        let (z, prop) = match rest.split_once('.') {
+            Some((n, p)) => (n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)), p),
+            None => (Some(0), rest),
+        };
+        if let Some(x) = z.and_then(|z| l.per.get(z)) {
+            match prop {
+                "effect" if !x.effect.is_empty() => return Some(Value::Str(x.effect.clone())),
+                "color" => return Some(Value::Str(hex(x.color))),
+                "bright" => return Some(Value::Int(x.bright as i64)),
+                _ => {}
+            }
         }
     }
     if let Some(h) = &d.headset {
@@ -648,6 +665,9 @@ fn dev_value(d: &DevState, k: &str) -> Option<Value> {
         if k == "slot" {
             return Some(Value::Int(kb.slot as i64));
         }
+    }
+    if let Some(t) = k.strip_prefix("sleep.").and_then(|id| d.timers.iter().find(|t| t.id == id)) {
+        return Some(Value::Int(t.secs as i64));
     }
     None
 }
@@ -1274,7 +1294,7 @@ impl App {
                 if d.keyboard.is_some() {
                     self.set_dev(&d, "rgb.bright", Value::Int((v * 2.55).round() as i64));
                 } else {
-                    self.set_dev(&d, "light.bright", Value::Int(v.round() as i64));
+                    self.light_set(&d, "bright", Value::Int(v.round() as i64));
                 }
             }
             "Actuation" => {
@@ -1514,9 +1534,16 @@ impl App {
                 }
             }
             "software" => self.set_dev(&d, "software", Value::Bool(i == 0)),
+            "light.zone" => {
+                self.st.borrow_mut().light_zone.insert(d.key.clone(), i);
+                self.refresh();
+            }
             "light.effect" => {
-                if let Some(e) = d.light.as_ref().and_then(|l| l.effects.get(i)) {
-                    self.set_dev(&d, "light.effect", Value::Str(e.clone()));
+                // the list the tab shows: shared by every zone, or the zone's own
+                let t = self.light_targets(&d);
+                let list = d.light.as_ref().map(|l| if t.len() == 1 { l.per[t[0]].effects.clone() } else { l.effects.clone() }).unwrap_or_default();
+                if let Some(e) = list.get(i) {
+                    self.light_set(&d, "effect", Value::Str(e.clone()));
                 }
             }
             "socd" => {
@@ -1536,12 +1563,12 @@ impl App {
                 self.apply_theme();
             }
             "light.color" => {
-                if let Some(c) = LOGI_COLORS.get(i) {
-                    self.dev_set("light.color", Value::Str(format!("{c:06X}")));
-                    // picking a color on "Off" means the user wants light
-                    if let Some(d) = self.cur_dev() {
-                        if d.light.as_ref().is_some_and(|l| l.effect.is_empty() || l.effect == "Off") {
-                            self.set_dev(&d, "light.effect", Value::Str("Static".into()));
+                if let (Some(c), Some(d)) = (LOGI_COLORS.get(i), self.cur_dev()) {
+                    self.light_set(&d, "color", Value::Str(format!("{c:06X}")));
+                    // picking a color for a zone that's off means the user wants light
+                    for z in self.light_targets(&d) {
+                        if d.light.as_ref().and_then(|l| l.per.get(z)).is_some_and(|x| x.effect.is_empty() || x.effect == "Off") {
+                            self.set_dev(&d, &format!("light.{}.effect", z + 1), Value::Str("Static".into()));
                         }
                     }
                 }
@@ -1567,6 +1594,11 @@ impl App {
             }
         } else if id == "rgb.effect" {
             self.dev_set(id, Value::Int(i as i64));
+        } else if let Some(t) = id.strip_prefix("sleep.") {
+            let Some(d) = self.cur_dev() else { return };
+            if let Some(s) = d.timers.iter().find(|x| x.id == t).and_then(|x| x.options().get(i).copied()) {
+                self.set_dev(&d, id, Value::Int(s as i64));
+            }
         }
     }
 
@@ -2232,7 +2264,7 @@ impl App {
             "Microphone" => self.tab_microphone(d, p),
             "Actuation" => self.tab_actuation(st, d, p, &pal),
             "Keymap" => self.tab_keymap(st, d, p, &pal),
-            "Lighting" => self.tab_lighting(d, p),
+            "Lighting" => self.tab_lighting(st, d, p),
             _ => self.tab_device(st, d, p),
         }
     }
@@ -2404,7 +2436,7 @@ impl App {
         p.sections.push((String::new(), rows));
     }
 
-    fn tab_lighting(&self, d: &DevState, p: &mut Page) {
+    fn tab_lighting(&self, st: &UiState, d: &DevState, p: &mut Page) {
         if let Some(kb) = &d.keyboard {
             let Some(rgb) = &kb.rgb else { return };
             let on = rgb.effect != 0;
@@ -2442,10 +2474,18 @@ impl App {
             return;
         }
         let Some(l) = &d.light else { return };
-        let off = l.effect.is_empty() || l.effect == "Off";
+        let Some(first) = l.per.first() else { return };
+        // which zone the controls edit: 0 every zone, n zone n
+        let zsel = st.light_zone.get(&d.key).copied().unwrap_or(0).min(l.per.len());
+        let z = if zsel == 0 { first } else { &l.per[zsel - 1] };
+        let effects = if zsel == 0 { &l.effects } else { &z.effects };
+        // with every zone chosen, the controls show what the zones share
+        let same = l.per.iter().all(|x| x.effect == first.effect && x.color == first.color && x.bright == first.bright);
+        let shown = zsel != 0 || same;
+        let off = z.effect.is_empty() || z.effect == "Off";
         p.hero = Some(Hero {
             label: "Brightness".into(),
-            value: l.bright as f32,
+            value: z.bright as f32,
             min: 0.0,
             max: 100.0,
             step: 1.0,
@@ -2453,29 +2493,69 @@ impl App {
             interactive: d.online,
             dots: 41,
             scale: strs(&["0", "25", "50", "75", "100"]),
-            note: if l.effect.is_empty() { "Showing the device's own effect".into() } else { String::new() },
+            note: if !shown {
+                "The zones differ; a change here sets all of them".into()
+            } else if z.effect.is_empty() {
+                "Showing the device's own effect".into()
+            } else {
+                String::new()
+            },
             ..Default::default()
         });
-        let c = rgb(u32::from_be_bytes([0, l.color[0], l.color[1], l.color[2]]));
+        let c = rgb(u32::from_be_bytes([0, z.color[0], z.color[1], z.color[2]]));
         p.dots = light_dots(
-            match l.effect.as_str() {
+            match z.effect.as_str() {
                 "Static" => Fx::Static(c),
                 "Breathe" => Fx::Breathe(c),
                 "Cycle" => Fx::Cycle,
                 _ => Fx::Off,
             },
-            if off { 0.0 } else { l.bright as f32 / 100.0 },
+            if off { 0.0 } else { z.bright as f32 / 100.0 },
         );
-        let sel = l.effects.iter().position(|e| *e == l.effect).map(|i| i as i32).unwrap_or(-1);
-        let csel = LOGI_COLORS.iter().position(|&x| x == u32::from_be_bytes([0, l.color[0], l.color[1], l.color[2]])).map(|i| i as i32).unwrap_or(-1);
-        p.sections.push((
-            String::new(),
-            vec![
-                Row::seg("light.effect", "Effect", "", l.effects.clone(), sel),
-                Row::swatches("light.color", "Color", "", LOGI_COLORS.iter().map(|&c| rgb(c)).collect(), csel),
-                Row::note("", &format!("Zones: {}. Stipple sets lighting while it runs; the device's own effect returns when it quits.", l.zones.join(", "))),
-            ],
-        ));
+        let sel = effects.iter().position(|e| shown && *e == z.effect).map(|i| i as i32).unwrap_or(-1);
+        let csel = LOGI_COLORS.iter().position(|&x| shown && x == u32::from_be_bytes([0, z.color[0], z.color[1], z.color[2]])).map(|i| i as i32).unwrap_or(-1);
+        let mut rows = Vec::new();
+        if l.per.len() > 1 {
+            let mut names = vec!["All zones".to_string()];
+            names.extend(l.zones.iter().cloned());
+            rows.push(Row::seg("light.zone", "Zone", "Light every zone the same, or each one on its own.", names, zsel as i32));
+        }
+        rows.push(Row::seg("light.effect", "Effect", "", effects.clone(), sel));
+        rows.push(Row::swatches("light.color", "Color", "", LOGI_COLORS.iter().map(|&c| rgb(c)).collect(), csel));
+        let each: Vec<String> = l
+            .zones
+            .iter()
+            .zip(&l.per)
+            .map(|(n, x)| {
+                let what = match x.effect.as_str() {
+                    "" => "the device's own".to_string(),
+                    "Static" | "Breathe" => format!("{} {}, {} %", x.effect, color_name(x.color), x.bright),
+                    "Cycle" => format!("Cycle, {} %", x.bright),
+                    e => e.to_string(),
+                };
+                format!("{n}: {what}")
+            })
+            .collect();
+        rows.push(Row::note("", &format!("{}. Stipple sets lighting while it runs; the device's own effect returns when it quits.", each.join(" · "))));
+        p.sections.push((String::new(), rows));
+    }
+
+    /// The zones the Lighting tab's controls change now (indices from 0).
+    fn light_targets(&self, d: &DevState) -> Vec<usize> {
+        let n = d.light.as_ref().map(|l| l.per.len()).unwrap_or(0);
+        match self.st.borrow().light_zone.get(&d.key).copied().unwrap_or(0) {
+            0 => (0..n).collect(),
+            z if z <= n => vec![z - 1],
+            _ => (0..n).collect(),
+        }
+    }
+
+    /// Sets one lighting property (effect, color, bright) on the zones the
+    /// Lighting tab edits.
+    fn light_set(&self, d: &DevState, prop: &str, v: Value) {
+        for z in self.light_targets(d) {
+            self.set_dev(d, &format!("light.{}.{prop}", z + 1), v.clone());
+        }
     }
 
     fn tab_actuation(&self, st: &mut UiState, d: &DevState, p: &mut Page, pal: &Pal) {
@@ -2735,6 +2815,19 @@ impl App {
         };
         rows.push(Row::text("Driver", "The device file that tells Stipple what this device can do.", &drv));
         p.sections.push(("About this device".into(), rows));
+
+        if !d.timers.is_empty() {
+            let rows = d
+                .timers
+                .iter()
+                .map(|t| {
+                    let opts = t.options();
+                    let sel = opts.iter().position(|&s| s == t.secs).map_or(-1, |i| i as i32);
+                    Row::select(&format!("sleep.{}", t.id), &t.label, &t.sub, opts.into_iter().map(crate::devices::duration_text).collect(), sel).enabled(d.online)
+                })
+                .collect();
+            p.sections.push(("Power saving".into(), rows));
+        }
 
         let mut up = Vec::new();
         if let Some(f) = &st.found {

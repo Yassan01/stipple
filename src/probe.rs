@@ -122,6 +122,22 @@ fn probe_logitech(api: &HidApi, d: &PhysDev, o: &mut String) {
                 let r = h.call(feat::ONBOARD_PROFILES, 5, &[(sec >> 8) as u8, sec as u8, (off >> 8) as u8, off as u8]);
                 let _ = writeln!(o, "     memory {sec:04X}+{off:03}: {:02X?}", r);
             }
+            if let Ok(size) = h.sector_size() {
+                for sec in [0u16, 1, 2] {
+                    match h.read_sector(sec, size) {
+                        Ok(s) if sec == 0 => {
+                            let _ = writeln!(o, "     sector {sec:04X} ({size} bytes): crc {}", if crate::hidpp::sector_ok(&s) { "ok" } else { "bad" });
+                        }
+                        Ok(s) => {
+                            let le = |i: usize| u16::from_le_bytes([s[i], s[i + 1]]);
+                            let _ = writeln!(o, "     sector {sec:04X} ({size} bytes): crc {}, light timers {} s / {} s", if crate::hidpp::sector_ok(&s) { "ok" } else { "bad" }, le(28), le(30));
+                        }
+                        Err(e) => {
+                            let _ = writeln!(o, "     sector {sec:04X}: {e:?}");
+                        }
+                    }
+                }
+            }
         }
         if h.has(feat::SIDETONE) {
             let _ = writeln!(o, "     sidetone: {:?}", h.sidetone());
@@ -168,6 +184,7 @@ fn probe_logitech(api: &HidApi, d: &PhysDev, o: &mut String) {
                 }
             }
             let _ = writeln!(o, "     rgb sw control: {:02X?}", h.call(feat::RGB_EFFECTS, 5, &[0]));
+            let _ = writeln!(o, "     rgb power timers [sel, flags, dim s, off s]: {:02X?}", h.call(feat::RGB_EFFECTS, 7, &[0, 0, 0]));
         }
         if h.has(0x8110) {
             let _ = writeln!(o, "     button spy count: {:02X?}", h.call(0x8110, 0, &[]));
@@ -201,6 +218,7 @@ fn probe_via(api: &HidApi, d: &PhysDev, o: &mut String) {
     let _ = writeln!(o, "   keychron firmware: {:?}", v.kc_firmware());
     let _ = writeln!(o, "   keychron features: {:?}", v.kc_features());
     let _ = writeln!(o, "   default layer: {:?}", v.kc_default_layer());
+    let _ = writeln!(o, "   wireless timers (backlight off, deep sleep, matrix scan; seconds): {:?}", v.kc_lpm());
     for id in 1..=4u8 {
         let _ = writeln!(o, "   rgb matrix value {id}: {:02X?}", v.custom_get(via::CH_RGB_MATRIX, id).map(|r| [r[3], r[4], r[5]]));
     }
@@ -432,4 +450,34 @@ pub fn flash(reinstall: bool, depot: Option<&std::path::Path>) {
         Ok(running) => println!("Done. {} runs {running} now.", d.name),
         Err(e) => println!("{e}"),
     }
+}
+
+/// `--viacall <vid:pid> <bytes…>`, all hex: one raw VIA report and the
+/// whole reply, "unhandled" (0xFF) included. Writes what it's given.
+pub fn via_call(args: &[String]) -> String {
+    let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let usage = "usage: --viacall <vid:pid> <bytes…>, all hex\n".to_string();
+    let Some(vp) = args.first() else { return usage };
+    let Some((v, p)) = vp.split_once(':').and_then(|(v, p)| Some((hex(v)? as u16, hex(p)? as u16))) else { return usage };
+    let bytes: Vec<u8> = args[1..].iter().filter_map(|s| hex(s)).map(|b| b as u8).collect();
+    if bytes.is_empty() {
+        return usage;
+    }
+    let mut api = match { #[allow(deprecated)] HidApi::new_without_enumerate() } {
+        Ok(a) => a,
+        Err(e) => return format!("hidapi: {e}\n"),
+    };
+    let devs = hid::enumerate(&mut api);
+    let Some(i) = devs.iter().filter(|d| d.vid == v && d.pid == p).find_map(|d| d.find(via::VIA_PAGE, via::VIA_USAGE)) else { return format!("{vp} has no VIA interface\n") };
+    let Some(link) = Link::open(&api, &i.path, &[i.path.clone()], None) else { return "cannot open\n".into() };
+    let mut msg = [0u8; 33];
+    let n = bytes.len().min(32);
+    msg[1..1 + n].copy_from_slice(&bytes[..n]);
+    link.flush();
+    if !link.write(&msg) {
+        return "write failed\n".into();
+    }
+    let c0 = bytes[0];
+    let r = link.wait(std::time::Duration::from_millis(800), |r| !r.is_empty() && (r[0] == c0 || r[0] == 0xFF));
+    format!("{:02X?}\n-> {:02X?}\n", bytes, r.map(|r| r[..r.len().min(16)].to_vec()))
 }

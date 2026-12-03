@@ -39,6 +39,8 @@ struct Dev {
     ctx: Arc<Ctx>,
     led: Option<(u16, Vec<Zone>)>,
     led_taken: bool,
+    /// 0x8071 lighting timers as the device has them: flags, dim s, off s
+    power: Option<(u16, u16, u16)>,
     spy_on: bool,
     spy_mask: u16,
     shift_from: Option<u16>,
@@ -78,6 +80,7 @@ pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, r
         ctx,
         led: None,
         led_taken: false,
+        power: None,
         spy_on: false,
         spy_mask: 0,
         shift_from: None,
@@ -252,6 +255,7 @@ impl Dev {
             self.st.headset = Some(hs);
         }
         self.read_led();
+        self.read_timers();
         self.inited = true;
         self.next_poll = Instant::now() + self.poll_every();
         self.reflect();
@@ -366,15 +370,124 @@ impl Dev {
         if zones.is_empty() {
             return;
         }
-        let effects = EFFECTS.iter().filter(|(_, id)| zones.iter().all(|z| z.effects.iter().any(|e| e.1 == *id))).map(|(n, _)| n.to_string()).collect();
-        self.st.light = Some(Light { zones: zone_names, effects, effect: String::new(), color: [255, 255, 255], bright: 100 });
+        let has = |z: &Zone, id: u16| z.effects.iter().any(|e| e.1 == id);
+        let effects = EFFECTS.iter().filter(|(_, id)| zones.iter().all(|z| has(z, *id))).map(|(n, _)| n.to_string()).collect();
+        let per = zones
+            .iter()
+            .map(|z| ZoneLight {
+                effects: EFFECTS.iter().filter(|(_, id)| has(z, *id)).map(|(n, _)| n.to_string()).collect(),
+                effect: String::new(),
+                color: [255, 255, 255],
+                bright: 100,
+            })
+            .collect();
+        self.st.light = Some(Light { zones: zone_names, effects, per });
         self.led = Some((f, zones));
+    }
+
+    /// The lighting timers of 0x8071 (fn 7): idle time before the lighting
+    /// dims and before it goes dark. The device counts them itself, as long
+    /// as it keeps power modes (see apply_light). These are what G HUB calls
+    /// power saving; the mouse's own sleep isn't adjustable.
+    fn read_timers(&mut self) {
+        self.st.timers.clear();
+        self.power = None;
+        if !self.h.has(feat::RGB_EFFECTS) {
+            return;
+        }
+        // [selector, flags (2), dim (2), off (2)], big endian seconds
+        let Ok(r) = self.h.call(feat::RGB_EFFECTS, 7, &[0, 0, 0]) else { return };
+        let be = |i: usize| u16::from_be_bytes([r[i], r[i + 1]]);
+        let (flags, dim, off) = (be(1), be(3), be(5));
+        self.power = Some((flags, dim, off));
+        // 0 (never) only where the device has it already, which shows that it
+        // takes it
+        let never = |v: &[u32], cur: u16| if cur == 0 { [v, &[0]].concat() } else { v.to_vec() };
+        self.st.timers = vec![
+            Timer::new("dim", "Lighting dims after", "Idle time before the lighting dims to save battery. Saved in the mouse, so it holds without Stipple.", dim as u32, &never(&[30, 60, 120, 300, 600], dim)),
+            Timer::new(
+                "off",
+                "Lighting turns off after",
+                "Idle time before the lighting turns off (G HUB calls it sleep). Saved in the mouse too. When the mouse itself sleeps is up to its firmware.",
+                off as u32,
+                &never(&[60, 300, 600, 1800, 3600], off),
+            ),
+        ];
+    }
+
+    fn apply_timers(&mut self) {
+        let Some((flags, dim, off)) = self.power else { return };
+        let get = |id: &str, cur: u16| self.st.timers.iter().find(|t| t.id == id).map_or(cur, |t| t.secs.min(0xFFFF) as u16);
+        let (d, o) = (get("dim", dim), get("off", off));
+        if (d, o) != (dim, off) {
+            let mut p = vec![1u8];
+            for v in [flags, d, o] {
+                p.extend_from_slice(&v.to_be_bytes());
+            }
+            let ok = self.h.call(feat::RGB_EFFECTS, 7, &p).is_ok();
+            crate::trace!("{} lighting timers {d} s / {o} s: {}", self.st.name, if ok { "ok" } else { "failed" });
+            if ok {
+                self.power = Some((flags, d, o));
+            }
+        }
+        self.store_timers(d, o);
+    }
+
+    /// Save the lighting timers in the mouse's onboard profiles too, as G HUB
+    /// does. Each switch between onboard and host mode reloads them from the
+    /// profile, so a change made only through 0x8071 is lost when Stipple
+    /// quits or the mouse powers up again. A profile keeps them at bytes
+    /// 28-31 (dim, off; little endian). A sector whose CRC doesn't check out
+    /// as read is left alone.
+    fn store_timers(&mut self, d: u16, o: u16) {
+        if !self.h.has(feat::ONBOARD_PROFILES) {
+            return;
+        }
+        let want = [d.to_le_bytes(), o.to_le_bytes()].concat();
+        // enabled user profiles, from the directory in sector 0
+        let mut secs = Vec::new();
+        'dir: for off in (0..64u16).step_by(16) {
+            let Ok(r) = self.h.call(feat::ONBOARD_PROFILES, 5, &[0, 0, (off >> 8) as u8, off as u8]) else { return };
+            for e in r.chunks(4) {
+                let sec = u16::from_be_bytes([e[0], e[1]]);
+                if sec == 0xFFFF {
+                    break 'dir;
+                }
+                if e[2] != 0 && sec != 0 && sec < 0x100 {
+                    secs.push(sec);
+                }
+            }
+        }
+        for sec in secs {
+            // bytes 16..32 hold the timers: one read when nothing changed
+            match self.h.call(feat::ONBOARD_PROFILES, 5, &[(sec >> 8) as u8, sec as u8, 0, 16]) {
+                Ok(r) if r[12..16] == want[..] => continue,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+            let Ok(size) = self.h.sector_size() else { return };
+            let Ok(mut s) = self.h.read_sector(sec, size) else { return };
+            if size < 34 || !crate::hidpp::sector_ok(&s) {
+                crate::trace!("{} profile {sec:04X}: unexpected contents, timers not saved", self.st.name);
+                continue;
+            }
+            s[28..32].copy_from_slice(&want);
+            let crc = crate::hidpp::crc_ccitt(&s[..size - 2]);
+            s[size - 2..].copy_from_slice(&crc.to_be_bytes());
+            let ok = self.h.write_sector(sec, &s).is_ok() && self.h.read_sector(sec, size).is_ok_and(|b| b == s);
+            crate::trace!("{} profile {sec:04X} lighting timers {d} s / {o} s: {}", self.st.name, if ok { "saved" } else { "failed" });
+        }
     }
 
     /// Copy wanted settings into the published state.
     fn reflect(&mut self) {
         let w = &self.want;
         let sw = self.software();
+        for t in self.st.timers.iter_mut() {
+            if let Some(s) = w.get(&format!("sleep.{}", t.id)).and_then(|v| v.int()) {
+                t.secs = s.clamp(0, 0xFFFF) as u32;
+            }
+        }
         if let Some(m) = &mut self.st.mouse {
             let (def_stages, def_stage) = self.onboard_stages.clone().unwrap_or((vec![400, 800, 1600, 3200, 6400], 1));
             m.stages = w.get("dpi.stages").and_then(|v| v.list()).map(|l| l.iter().map(|&x| x.clamp(50, 65535) as u16).collect()).filter(|v: &Vec<u16>| !v.is_empty()).unwrap_or(def_stages);
@@ -390,17 +503,21 @@ impl Dev {
             }
         }
         if let Some(l) = &mut self.st.light {
-            if let Some(e) = w.get("light.effect").and_then(|v| v.str()) {
-                l.effect = e.into();
-            } else if w.contains_key("light.bright") || w.contains_key("light.color") {
-                // a brightness or color on its own means a steady light
-                l.effect = "Static".into();
-            }
-            if let Some(c) = w.get("light.color").and_then(|v| v.str()) {
-                l.color = parse_color(c);
-            }
-            if let Some(b) = w.get("light.bright").and_then(|v| v.int()) {
-                l.bright = b.clamp(0, 100) as u8;
+            for (z, zl) in l.per.iter_mut().enumerate() {
+                // the zone's own setting, else the one for every zone
+                let get = |p: &str| w.get(&format!("light.{}.{p}", z + 1)).or_else(|| w.get(&format!("light.{p}")));
+                if let Some(e) = get("effect").and_then(|v| v.str()) {
+                    zl.effect = e.into();
+                } else if get("bright").is_some() || get("color").is_some() {
+                    // a brightness or color on its own means a steady light
+                    zl.effect = "Static".into();
+                }
+                if let Some(c) = get("color").and_then(|v| v.str()) {
+                    zl.color = parse_color(c);
+                }
+                if let Some(b) = get("bright").and_then(|v| v.int()) {
+                    zl.bright = b.clamp(0, 100) as u8;
+                }
             }
         }
         let desc = self.st.desc.clone();
@@ -460,6 +577,7 @@ impl Dev {
                 "eq" | "eq.preset" => self.apply_eq(),
                 k if k.starts_with("light.") => light = true,
                 k if k.starts_with("button.") => self.apply_buttons(),
+                k if k.starts_with("sleep.") => self.apply_timers(),
                 _ => {}
             }
         }
@@ -489,6 +607,9 @@ impl Dev {
         self.apply_gkeys();
         if self.want.keys().any(|k| k.starts_with("light.")) {
             self.apply_light();
+        }
+        if self.want.keys().any(|k| k.starts_with("sleep.")) {
+            self.apply_timers();
         }
     }
 
@@ -622,32 +743,43 @@ impl Dev {
         let Some(l) = self.st.light.clone() else { return };
         let Some((f, zones)) = &self.led else { return };
         let f = *f;
-        let Some(&(_, id)) = EFFECTS.iter().find(|(n, _)| *n == l.effect) else { return };
+        // per zone: (zone index, the zone's index for the effect, params);
+        // zones Stipple hasn't set, or that lack the effect, are left alone
+        let mut writes = Vec::new();
+        for (z, zl) in zones.iter().zip(&l.per) {
+            let Some(&(_, id)) = EFFECTS.iter().find(|(n, _)| *n == zl.effect) else { continue };
+            let Some(&(ei, _)) = z.effects.iter().find(|e| e.1 == id) else { continue };
+            let b = zl.bright.min(100);
+            let sc = |c: u8| ((c as u16 * b as u16) / 100) as u8;
+            let mut params = [0u8; 10];
+            match id {
+                0x0001 => params[..3].copy_from_slice(&[sc(zl.color[0]), sc(zl.color[1]), sc(zl.color[2])]),
+                0x000A => {
+                    params[..3].copy_from_slice(&zl.color);
+                    params[3..5].copy_from_slice(&4000u16.to_be_bytes());
+                    params[6] = b.max(1);
+                }
+                0x0003 => {
+                    params[5..7].copy_from_slice(&8000u16.to_be_bytes());
+                    params[7] = b.max(1);
+                }
+                _ => {}
+            }
+            writes.push((z.index, ei, params));
+        }
+        if writes.is_empty() {
+            return;
+        }
         if !self.led_taken {
             // Take LED control from the device first; until then it ignores
-            // effect writes. 0x8071: SetSWControl(mode 3, flags 5), as G HUB
-            // sends it. 0x8070: LED control = software.
-            let ok = if f == feat::RGB_EFFECTS { self.h.call(f, 5, &[1, 3, 5]) } else { self.h.call(f, 8, &[1]) };
+            // effect writes. 0x8071: SetSWControl(clusters, no events). G HUB
+            // also takes the power modes (3) and dims the lighting itself on
+            // the idle events; left to the device, it runs its own timers.
+            // 0x8070: LED control = software.
+            let ok = if f == feat::RGB_EFFECTS { self.h.call(f, 5, &[1, 1, 0]) } else { self.h.call(f, 8, &[1]) };
             self.led_taken = ok.is_ok();
         }
-        let b = l.bright.min(100);
-        let sc = |c: u8| ((c as u16 * b as u16) / 100) as u8;
-        let mut params = [0u8; 10];
-        match id {
-            0x0001 => params[..3].copy_from_slice(&[sc(l.color[0]), sc(l.color[1]), sc(l.color[2])]),
-            0x000A => {
-                params[..3].copy_from_slice(&l.color);
-                params[3..5].copy_from_slice(&4000u16.to_be_bytes());
-                params[6] = b.max(1);
-            }
-            0x0003 => {
-                params[5..7].copy_from_slice(&8000u16.to_be_bytes());
-                params[7] = b.max(1);
-            }
-            _ => {}
-        }
-        let zl: Vec<(u8, u8)> = zones.iter().filter_map(|z| z.effects.iter().find(|e| e.1 == id).map(|e| (z.index, e.0))).collect();
-        for (zi, ei) in zl {
+        for (zi, ei, params) in writes {
             // [zone, effect index, 10 params] (+ 0x8071's trailing 0x01)
             let mut p = vec![zi, ei];
             p.extend_from_slice(&params);

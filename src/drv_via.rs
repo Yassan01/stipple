@@ -28,6 +28,8 @@ struct Kb {
     save_rgb: Option<Instant>,
     rgb_dirty: Vec<String>,
     rgb_at: Option<Instant>,
+    /// wireless timers as the keyboard has them, in seconds (see timers())
+    lpm: Option<Vec<u16>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,7 +39,7 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
     st.link = desc.as_ref().and_then(|d| d.link.clone()).unwrap_or_else(|| "USB".into());
     st.desc = desc;
     let want = ctx.settings(&key);
-    let mut k = Kb { v: Via::new(link), st, want, ctx, okmc: 0, socd: 0, size: 0, save_am: None, save_rgb: None, rgb_dirty: vec![], rgb_at: None };
+    let mut k = Kb { v: Via::new(link), st, want, ctx, okmc: 0, socd: 0, size: 0, save_am: None, save_rgb: None, rgb_dirty: vec![], rgb_at: None, lpm: None };
     k.init();
     loop {
         let now = Instant::now();
@@ -116,6 +118,9 @@ impl Kb {
         if let (Some(b), Some(e), Some(s), Some(c)) = (get(via::RGB_BRIGHTNESS), get(via::RGB_EFFECT), get(via::RGB_SPEED), get(via::RGB_COLOR)) {
             kb.rgb = Some(Rgb { bright: b[3], effect: e[3], speed: s[3], hue: c[3], sat: c[4] });
         }
+        // Bluetooth or 2.4 GHz: the timers it keeps while connected that way
+        self.lpm = if feats & 0x06 != 0 { self.v.kc_lpm() } else { None };
+        self.timers();
         self.st.firmware = fw.clone().unwrap_or_default();
         let fwshort = self.st.firmware.split_whitespace().next().unwrap_or("").to_string();
         self.st.meta = vec!["Keyboard".into(), self.st.link.clone(), format!("{:04X}:{:04X}", self.st.vid, self.st.pid), format!("VIA {}", proto)];
@@ -134,6 +139,71 @@ impl Kb {
             self.select_slot(s as u8);
         }
         self.publish();
+    }
+
+    /// The wireless timers as rows. They live on the keyboard (it saves
+    /// them itself) and count only on Bluetooth or 2.4 GHz. In the order the
+    /// keyboard keeps them: backlight off, deep sleep (Keychron's wireless
+    /// connection time-out), and on newer firmware such as the K10 HE's,
+    /// the matrix scan time-out, which may not be longer than deep sleep.
+    fn timers(&mut self) {
+        let Some(t) = self.lpm.clone().filter(|t| t.len() >= 2) else {
+            self.st.timers.clear();
+            return;
+        };
+        let mut rows = vec![Timer::new(
+            "backlight",
+            "Backlight turns off after",
+            "Idle time on Bluetooth or 2.4 GHz before the backlight goes dark.",
+            t[0] as u32,
+            &[10, 30, 60, 300, 600, 1800],
+        )];
+        if let Some(&scan) = t.get(2) {
+            rows.push(Timer::new(
+                "scan",
+                "Key scanning eases off after",
+                "Idle time before the keyboard scans its keys less, to save battery while staying connected. Keychron calls it the matrix scan time-out.",
+                scan as u32,
+                &[60, 300, 600, 1800, 3600],
+            ));
+        }
+        rows.push(Timer::new(
+            "sleep",
+            "Deep sleep after",
+            "Idle time before the keyboard drops the connection and sleeps; a key press wakes it in a second or two. The keyboard keeps these timers itself.",
+            t[1] as u32,
+            &[600, 1800, 3600, 5400, 7200, 14400, 43200],
+        ));
+        self.st.timers = rows;
+    }
+
+    /// `sleep.backlight`, `sleep.scan` or `sleep.sleep`. Every timer is
+    /// written together, the others as the keyboard had them.
+    fn set_timer(&mut self, id: &str, secs: i64) {
+        let Some(had) = self.lpm.clone() else { return };
+        // the keyboard refuses backlight under 5 s, deep sleep under 60 s, and
+        // scanning that eases off later than deep sleep
+        let mut want = had.clone();
+        match id {
+            "backlight" => want[0] = secs.clamp(5, 0xFFFF) as u16,
+            "sleep" => {
+                want[1] = secs.clamp(60, 0xFFFF) as u16;
+                let deep = want[1];
+                if let Some(scan) = want.get_mut(2) {
+                    *scan = (*scan).min(deep);
+                }
+            }
+            "scan" if want.len() > 2 => {
+                want[2] = secs.clamp(1, 0xFFFF) as u16;
+                want[1] = want[1].max(want[2]);
+            }
+            _ => return,
+        }
+        let ok = self.v.kc_set_lpm(&want);
+        crate::trace!("{} wireless timers {want:?} s: {}", self.st.name, if ok { "ok" } else { "refused" });
+        // read back what it keeps
+        self.lpm = self.v.kc_lpm().or(Some(if ok { want } else { had }));
+        self.timers();
     }
 
     fn read_profile(&self, slot: u8) -> Option<AnalogProfile> {
@@ -227,6 +297,11 @@ impl Kb {
                 if let Some(s) = v.int() {
                     self.want.insert("slot".into(), v.clone());
                     self.select_slot(s as u8);
+                }
+            }
+            k if k.starts_with("sleep.") => {
+                if let Some(s) = v.int() {
+                    self.set_timer(&k["sleep.".len()..], s);
                 }
             }
             "act.all" => {

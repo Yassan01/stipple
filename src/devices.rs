@@ -33,9 +33,61 @@ pub struct Light {
     pub zones: Vec<String>,
     /// Effects every zone supports, by our names: Off, Static, Breathe, Cycle
     pub effects: Vec<String>,
+    /// each zone's own lighting, in the order of `zones`
+    pub per: Vec<ZoneLight>,
+}
+
+/// One lighting zone. Settings: `light.<n>.effect` / `.color` / `.bright`
+/// for zone n (from 1); `light.effect` and the like, from older versions
+/// and G HUB imports, apply to zones without their own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ZoneLight {
+    /// what this zone supports
+    pub effects: Vec<String>,
+    /// "" while Stipple hasn't set it (the device's own effect)
     pub effect: String,
     pub color: [u8; 3],
     pub bright: u8,
+}
+
+/// A timer the device runs by itself, such as when its lighting goes dark or
+/// when it sleeps. Setting `sleep.<id>`, in seconds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timer {
+    pub id: String,
+    pub label: String,
+    pub sub: String,
+    pub secs: u32,
+    /// what Stipple offers, in seconds; 0 = never
+    pub choices: Vec<u32>,
+}
+
+impl Timer {
+    pub fn new(id: &str, label: &str, sub: &str, secs: u32, choices: &[u32]) -> Timer {
+        Timer { id: id.into(), label: label.into(), sub: sub.into(), secs, choices: choices.to_vec() }
+    }
+
+    /// The choices plus the value it has now, shortest first, never last.
+    pub fn options(&self) -> Vec<u32> {
+        let mut v = self.choices.clone();
+        if !v.contains(&self.secs) {
+            v.push(self.secs);
+        }
+        v.sort_by_key(|&s| if s == 0 { u32::MAX } else { s });
+        v
+    }
+}
+
+/// "30 s", "5 min", "1 h 30 min", "Never".
+pub fn duration_text(s: u32) -> String {
+    match s {
+        0 => "Never".into(),
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 && s % 60 == 0 => format!("{} min", s / 60),
+        s if s < 3600 => format!("{} min {} s", s / 60, s % 60),
+        s if s % 3600 == 0 => format!("{} h", s / 3600),
+        s => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -125,6 +177,8 @@ pub struct DevState {
     pub mouse: Option<Mouse>,
     pub headset: Option<Headset>,
     pub keyboard: Option<Keyboard>,
+    /// timers the device keeps by itself (lighting off, sleep)
+    pub timers: Vec<Timer>,
     pub desc: Option<Arc<Descriptor>>,
     /// bumped on every publish so the UI can tell snapshots apart
     pub rev: u64,
@@ -476,4 +530,27 @@ fn spawn_via(ctx: &Arc<Ctx>, api: &HidApi, d: &PhysDev, key: String, ident: Stri
         })
         .ok()?;
     Some(Running { tx, done, ident })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_texts() {
+        assert_eq!(duration_text(0), "Never");
+        assert_eq!(duration_text(30), "30 s");
+        assert_eq!(duration_text(300), "5 min");
+        assert_eq!(duration_text(90), "1 min 30 s");
+        assert_eq!(duration_text(3600), "1 h");
+        assert_eq!(duration_text(5400), "1 h 30 min");
+    }
+
+    #[test]
+    fn timer_options_hold_the_current_value() {
+        let t = Timer::new("off", "", "", 45, &[0, 60, 30]);
+        assert_eq!(t.options(), vec![30, 45, 60, 0]);
+        let t = Timer::new("off", "", "", 60, &[60, 300]);
+        assert_eq!(t.options(), vec![60, 300]);
+    }
 }

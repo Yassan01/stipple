@@ -16,9 +16,9 @@ of the way when you close the window.
 
 | Device | Protocol | What you can change |
 |---|---|---|
-| Logitech G703 LIGHTSPEED (and other HID++ 2.0 mice) | HID++ over the receiver or USB | DPI stages, polling rate, button actions (DPI cycle / shift, media, back/forward…), lighting, battery |
-| Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting, battery; the mute and power buttons (mic mute with the headset's own beeps, battery level read out in the headset, or media keys) and G HUB's low-battery warning |
-| Keychron K10 HE (ISO and ANSI) and other VIA keyboards | VIA + Keychron analog extensions | actuation point (all keys or per key), rapid trigger, snap tap (SOCD), onboard profile slot, keymap on every layer, RGB |
+| Logitech G703 LIGHTSPEED (and other HID++ 2.0 mice) | HID++ over the receiver or USB | DPI stages, polling rate, button actions (DPI cycle / shift, media, back/forward…), lighting per zone (effect, color, brightness), when the lighting dims and goes dark, battery |
+| Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting per zone, battery; the mute and power buttons (mic mute with the headset's own beeps, battery level read out in the headset, or media keys) and G HUB's low-battery warning |
+| Keychron K10 HE (ISO and ANSI) and other VIA keyboards | VIA + Keychron analog extensions | actuation point (all keys or per key), rapid trigger, snap tap (SOCD), onboard profile slot, keymap on every layer, RGB, the wireless timers (backlight off, key scanning, deep sleep) |
 | Anything else | — | listed under **Other devices**, with firmware updates when the catalog knows the device or its maker |
 
 Pages are built from what a device reports about itself, so another HID++
@@ -31,8 +31,9 @@ can't report (names, key layout, battery curve) comes from a small TOML
 1. Quit G HUB (and turn off its autostart). Both apps talking to the same
    mouse at the same time will fight. Stipple shows a warning while G HUB runs.
    The first time Stipple starts it copies G HUB's current profile over: DPI
-   stages, polling rate, buttons, lighting, equalizer and the headset's
-   button assignments (*Settings › G HUB › Import* does it again). G HUB
+   stages, polling rate, buttons, lighting (zone by zone), lighting power
+   saving, equalizer and the headset's button assignments (*Settings › G HUB ›
+   Import* does it again). G HUB
    itself is only read, never changed.
 2. Run `stipple.exe`. Closing the window keeps it in the notification area;
    right-click the dot icon for profiles, battery levels, update check and Quit.
@@ -47,6 +48,7 @@ Command line:
 | `--probe` | print a read-only report of every device it finds (with the report layout of headset media and phone-key channels) |
 | `--listen <seconds>` | log raw Logitech reports, read-only (for protocol work) |
 | `--call <vid:pid> <index> <feature> <fn> [bytes…]` | send one HID++ request and print the reply, all hex (for protocol work; can write) |
+| `--viacall <vid:pid> <bytes…>` | send one raw VIA report and print the whole reply, all hex (for protocol work; can write) |
 | `--say "<text>" [device]` | say `text` through the sound device whose name contains `device`; a prompt name (`battery_50`, `mic_muted`) plays that prompt |
 | `--voice [folder]` | list the headset prompts built into this copy and save them as WAV files in `folder` to listen to (plays nothing) |
 | `--mic <device>` | flip the mute of that microphone in Windows, like a headset button set to *Mic mute* |
@@ -208,7 +210,7 @@ Checked on real hardware (G703 over LIGHTSPEED, G733, K10 HE ISO):
 - K10 brightness (read back from the keyboard), G733 volume and mic level
   through Windows, typed DPI stages.
 - Lighting writes are accepted and read back: the G703 takes software LED
-  control (0x8071, as G HUB does) and the G733 stores the effect (0x8070).
+  control (0x8071) and the G733 stores the effect (0x8070).
 
 - Importing G HUB's settings (read from its settings.db), muting the G733's
   microphone through Windows, and installing a newer device file by itself.
@@ -235,16 +237,39 @@ Checked on real hardware (G703 over LIGHTSPEED, G733, K10 HE ISO):
   accepted Logitech's signature and came back running MPM 22.02.B0015, 46 s
   in all. The app's *Update* button runs the same code; it shows only for a
   newer package, so it hasn't been clicked on hardware yet.
+- The K10 HE's wireless timers (*Device › Power saving*). Its firmware keeps
+  three, in seconds: backlight off, deep sleep (Keychron's wireless
+  connection time-out) and the matrix scan time-out, which may not be longer
+  than deep sleep; Keychron's published source has only the first two. A
+  write with fewer values than the keyboard has, or with scanning longer than
+  deep sleep, is refused. Stipple writes all three and lowers scanning along
+  with deep sleep. Tested over the cable; the timers count only on
+  Bluetooth or 2.4 GHz.
+- The G703's lighting timers (*Device › Power saving*: dims after, turns off
+  after). The mouse keeps them in two places: 0x8071's power mode config
+  (fn 7, big-endian seconds) and bytes 28-31 of each onboard profile
+  (little endian; G HUB's 60 s and 300 s). Every switch between onboard and
+  host mode reloads them from the profile, so a value written only to 0x8071
+  was gone as soon as Stipple quit. Stipple writes both. A profile sector is
+  rewritten only when its CRC-CCITT checks out as read, and it is read back
+  afterwards; `--probe` shows each sector's CRC and timers. Tested: 30 s /
+  120 s set in the app were still there after Stipple quit and across mode
+  switches.
 
 Written to the protocol but **not yet confirmed by eye or ear** on the devices:
-whether the LEDs visibly follow, the G733 EQ write and sidetone writes. If one
-of them does nothing, `--listen` (or `--log`) plus the setting you changed is
-the quickest way to see why.
+whether the LEDs visibly follow, the G733 EQ write and sidetone writes, and
+whether the G703's lighting really dims and goes dark on those timers while
+Stipple sets it. For that, Stipple now takes the LED clusters but leaves the
+power modes to the mouse; G HUB takes both and dims the lighting itself. If
+one of them does nothing, `--listen` (or `--log`) plus the setting you
+changed is the quickest way to see why.
 
 Not possible without Logitech's driver: DTS Headphone:X 2.0 surround and
 Blue VO!CE run inside G HUB's own audio driver (the *Surround* row points to
 Windows Sonic instead). The G733's sleep timer isn't reachable over HID++
-(the headset lists no feature for it).
+(the headset lists no feature for it, and G HUB has no setting for it
+either). The G703 sleeps when its firmware decides; it lists no feature for
+that, so only its lighting timers can be set.
 
 Not done yet: saving DPI/buttons into the mouse's onboard memory (settings
 apply while Stipple runs), DKS / mod-tap on the keyboard, Windows Dynamic

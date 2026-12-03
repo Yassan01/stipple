@@ -418,6 +418,42 @@ impl Hidpp {
         self.call(feat::ONBOARD_PROFILES, 1, &[mode]).map(|_| ())
     }
 
+    /// Size in bytes of one sector of the onboard memory (0x8100 getInfo).
+    pub fn sector_size(&mut self) -> Res<usize> {
+        let r = self.call(feat::ONBOARD_PROFILES, 0, &[])?;
+        Ok(u16::from_be_bytes([r[7], r[8]]) as usize)
+    }
+
+    /// One whole sector, 16 bytes at a time; the last read ends at the
+    /// sector's end, because the device refuses reads past it.
+    pub fn read_sector(&mut self, sec: u16, size: usize) -> Res<Vec<u8>> {
+        if size < 16 {
+            return Err(Error::Proto(2));
+        }
+        let mut out = vec![0u8; size];
+        let mut off = 0;
+        while off < size {
+            let at = off.min(size - 16);
+            let r = self.call(feat::ONBOARD_PROFILES, 5, &[(sec >> 8) as u8, sec as u8, (at >> 8) as u8, at as u8])?;
+            out[at..at + 16].copy_from_slice(&r);
+            off = at + 16;
+        }
+        Ok(out)
+    }
+
+    /// Write a whole sector: memoryAddrWrite, 16-byte memoryWrites, then
+    /// memoryWriteEnd. The caller sets the CRC in the last two bytes.
+    pub fn write_sector(&mut self, sec: u16, data: &[u8]) -> Res<()> {
+        let n = data.len();
+        self.call(feat::ONBOARD_PROFILES, 6, &[(sec >> 8) as u8, sec as u8, 0, 0, (n >> 8) as u8, n as u8])?;
+        for c in data.chunks(16) {
+            let mut b = [0u8; 16];
+            b[..c.len()].copy_from_slice(c);
+            self.call(feat::ONBOARD_PROFILES, 7, &b)?;
+        }
+        self.call(feat::ONBOARD_PROFILES, 8, &[]).map(|_| ())
+    }
+
     pub fn sidetone(&mut self) -> Res<u8> {
         Ok(self.call(feat::SIDETONE, 0, &[])?[0])
     }
@@ -494,4 +530,30 @@ pub fn volt_to_pct(mv: u16) -> u8 {
         }
     }
     0
+}
+
+/// CRC-16/CCITT (polynomial 0x1021, start 0xFFFF), which closes every sector
+/// of the onboard memory, big endian.
+pub fn crc_ccitt(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+/// Whether a sector read from the onboard memory ends in its own CRC.
+pub fn sector_ok(s: &[u8]) -> bool {
+    s.len() > 2 && crc_ccitt(&s[..s.len() - 2]) == u16::from_be_bytes([s[s.len() - 2], s[s.len() - 1]])
+}
+
+#[cfg(test)]
+mod crc_tests {
+    #[test]
+    fn ccitt_check_value() {
+        assert_eq!(super::crc_ccitt(b"123456789"), 0x29B1);
+    }
 }

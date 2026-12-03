@@ -20,6 +20,7 @@ pub mod cmd {
     pub const KC_FIRMWARE: u8 = 0xA1;
     pub const KC_FEATURES: u8 = 0xA2;
     pub const KC_DEFAULT_LAYER: u8 = 0xA3;
+    pub const KC_MISC: u8 = 0xA7;
     pub const KC_ANALOG: u8 = 0xA9;
 }
 
@@ -35,6 +36,10 @@ pub mod am {
     pub const RESET_PROFILE: u8 = 0x1E;
     pub const SAVE_PROFILE: u8 = 0x1F;
 }
+
+/// Keychron misc sub-commands (byte 1 after 0xA7): the wireless timers.
+pub const MISC_LPM_GET: u8 = 0x0B;
+pub const MISC_LPM_SET: u8 = 0x0C;
 
 /// VIA custom value channel for QMK RGB matrix and its value ids.
 pub const CH_RGB_MATRIX: u8 = 3;
@@ -62,7 +67,7 @@ impl Via {
             return None;
         }
         let c0 = data[0];
-        let c1 = if c0 == cmd::KC_ANALOG { data.get(1).copied() } else { None };
+        let c1 = if c0 == cmd::KC_ANALOG || c0 == cmd::KC_MISC { data.get(1).copied() } else { None };
         let r = self.link.wait(Duration::from_millis(500), |r| {
             !r.is_empty() && (r[0] == c0 || r[0] == 0xFF) && c1.map_or(true, |c| r.len() > 1 && r[1] == c)
         })?;
@@ -132,6 +137,34 @@ impl Via {
 
     pub fn kc_default_layer(&self) -> Option<u8> {
         self.send(&[cmd::KC_DEFAULT_LAYER]).map(|r| r[1])
+    }
+
+    /// Keychron's misc group: the reply after the echoed command bytes is
+    /// a status byte (0 = ok) and the payload.
+    pub fn kc_misc(&self, sub: u8, args: &[u8]) -> Option<[u8; 32]> {
+        let mut m = vec![cmd::KC_MISC, sub];
+        m.extend_from_slice(args);
+        self.send(&m)
+    }
+
+    /// The wireless timers, in seconds, counted while connected and idle:
+    /// backlight off, sleep, and whatever newer firmware adds after them
+    /// (the K10 HE has a third). None when the firmware doesn't have them.
+    /// Read only.
+    pub fn kc_lpm(&self) -> Option<Vec<u16>> {
+        let r = self.kc_misc(MISC_LPM_GET, &[])?;
+        // the reply is the request buffer, zeros after the timers, and the
+        // keyboard never keeps a timer at 0
+        let t: Vec<u16> = r[3..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&v| v != 0).take(8).collect();
+        (r[2] == 0 && t.len() >= 2).then_some(t)
+    }
+
+    /// Writes every timer back, as kc_lpm read them; the keyboard saves them
+    /// itself. It refuses backlight under 5 s, sleep under 60 s, and a write
+    /// with fewer timers than it has.
+    pub fn kc_set_lpm(&self, timers: &[u16]) -> bool {
+        let b: Vec<u8> = timers.iter().flat_map(|t| t.to_le_bytes()).collect();
+        self.kc_misc(MISC_LPM_SET, &b).is_some_and(|r| r[2] == 0)
     }
 
     pub fn am(&self, sub: u8, args: &[u8]) -> Option<[u8; 32]> {

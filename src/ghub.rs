@@ -78,6 +78,29 @@ fn read_db() -> Result<String, String> {
 }
 
 /// What the import did, one line per device, for the UI.
+/// One G HUB lighting effect as Stipple's settings, without the "light."
+/// prefix: effect, and color and brightness where it has them.
+fn light_effect(e: &json::J) -> Option<Vec<(String, Value)>> {
+    let (name, params) = match e.get("id").and_then(|i| i.str())? {
+        "OFF" => ("Off", None),
+        "FIXED" => ("Static", e.get("fixedParams")),
+        "BREATHING" => ("Breathe", e.get("breathingParams")),
+        "CYCLE" => ("Cycle", e.get("cycleParams")),
+        _ => return None,
+    };
+    let mut out = vec![("effect".to_string(), Value::Str(name.into()))];
+    if let Some(p) = params {
+        if let Some(hex) = p.path(&["color", "hex"]).and_then(|h| h.str()) {
+            out.push(("color".into(), Value::Str(hex.trim_start_matches('#').to_ascii_uppercase())));
+        }
+        if let Some(i) = p.get("intensity").and_then(|i| i.num()) {
+            let pct = if i <= 1.0 { i * 100.0 } else { i };
+            out.push(("bright".into(), Value::Int(pct.round().clamp(1.0, 100.0) as i64)));
+        }
+    }
+    Some(out)
+}
+
 pub fn import(c: &mut Config) -> Result<Vec<String>, String> {
     let doc = read_db()?;
     let root = json::parse(&doc).ok_or("G HUB's settings could not be read")?;
@@ -177,24 +200,30 @@ pub fn import(c: &mut Config) -> Result<Vec<String>, String> {
                 }
                 w if w.starts_with("lighting_setting") => {
                     let effects = card.path(&["firmwareLightingSettings", "effects"]).or(card.path(&["lightingSettings", "effects"])).map(|e| e.arr()).unwrap_or_default();
-                    // Stipple runs one effect on every zone: take the first lit one
-                    let e = effects.iter().find(|e| e.get("id").and_then(|i| i.str()) != Some("OFF")).or(effects.first());
-                    let Some(e) = e else { continue };
-                    let (name, params) = match e.get("id").and_then(|i| i.str()).unwrap_or("") {
-                        "OFF" => ("Off", None),
-                        "FIXED" => ("Static", e.get("fixedParams")),
-                        "BREATHING" => ("Breathe", e.get("breathingParams")),
-                        "CYCLE" => ("Cycle", e.get("cycleParams")),
-                        _ => continue,
+                    // G HUB has one effect per zone, tagged with the zone's
+                    // kind; the device file names Stipple's zones
+                    let zones = u16::from_str_radix(pid, 16).ok().and_then(|p| crate::descriptor::find(0x046D, p)).map(|d| d.zones.clone()).unwrap_or_default();
+                    let zone_of = |e: &json::J| {
+                        let name = match e.get("zoneType").and_then(|z| z.str())? {
+                            "ZONE_PRIMARY" => "Primary",
+                            "ZONE_BRANDING" => "Logo",
+                            _ => return None,
+                        };
+                        zones.iter().position(|z| z == name)
                     };
-                    got.push(("light.effect".into(), Value::Str(name.into())));
-                    if let Some(p) = params {
-                        if let Some(hex) = p.path(&["color", "hex"]).and_then(|h| h.str()) {
-                            got.push(("light.color".into(), Value::Str(hex.trim_start_matches('#').to_ascii_uppercase())));
+                    let parsed: Vec<_> = effects.iter().filter_map(|e| light_effect(e).map(|l| (zone_of(e), l))).collect();
+                    let all_same = parsed.windows(2).all(|w| w[0].1 == w[1].1);
+                    if !all_same && !parsed.is_empty() && parsed.iter().all(|(z, _)| z.is_some()) {
+                        for (z, l) in &parsed {
+                            let z = z.unwrap_or(0) + 1;
+                            got.extend(l.iter().map(|(k, v)| (format!("light.{z}.{k}"), v.clone())));
                         }
-                        if let Some(i) = p.get("intensity").and_then(|i| i.num()) {
-                            let pct = if i <= 1.0 { i * 100.0 } else { i };
-                            got.push(("light.bright".into(), Value::Int(pct.round().clamp(1.0, 100.0) as i64)));
+                    } else {
+                        // the same on every zone, or zones Stipple can't tell
+                        // apart: the first lit one goes on all of them
+                        let lit = parsed.iter().find(|(_, l)| !l.iter().any(|(k, v)| k == "effect" && *v == Value::Str("Off".into())));
+                        if let Some((_, l)) = lit.or(parsed.first()) {
+                            got.extend(l.iter().map(|(k, v)| (format!("light.{k}"), v.clone())));
                         }
                     }
                 }
@@ -211,6 +240,15 @@ pub fn import(c: &mut Config) -> Result<Vec<String>, String> {
                 _ => {}
             }
         }
+        // power saving is kept outside the profiles: idle time before the
+        // lighting dims ("inactivity") and goes dark ("sleep")
+        if let Some(ps) = root.get(&format!("lighting/{model}/power_saving")) {
+            for (k, id) in [("inactivity", "dim"), ("sleep", "off")] {
+                if let Some(s) = ps.path(&[k, "seconds"]).and_then(|v| v.num()).filter(|&s| s >= 0.0) {
+                    got.push((format!("sleep.{id}"), Value::Int(s as i64)));
+                }
+            }
+        }
         if got.is_empty() {
             continue;
         }
@@ -221,6 +259,7 @@ pub fn import(c: &mut Config) -> Result<Vec<String>, String> {
                 "button" | "key" => "buttons",
                 "light" => "lighting",
                 "eq" => "equalizer",
+                "sleep" => "power saving",
                 _ => "other",
             }) {
             if !what.contains(&w) {
