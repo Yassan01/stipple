@@ -115,6 +115,8 @@ pub struct DevState {
     pub pid: u16,
     pub protocol: String,
     pub firmware: String,
+    /// bootloader, update mode and product IDs (HID++ devices)
+    pub fwinfo: Option<crate::hidpp::FwInfo>,
     pub online: bool,
     pub status: String,
     pub battery: Option<Bat>,
@@ -143,6 +145,8 @@ pub struct Plain {
     pub vid: u16,
     pub pid: u16,
     pub what: String,
+    /// the USB revision (bcdDevice), the firmware version most makers use
+    pub release: u16,
 }
 
 pub struct Ctx {
@@ -175,6 +179,8 @@ pub struct Registry {
     pub devs: Mutex<Vec<DevState>>,
     pub txs: Mutex<HashMap<String, Sender<Cmd>>>,
     pub plain: Mutex<Vec<Plain>>,
+    /// vendor IDs Stipple lets go of while a maker's firmware updater runs
+    pub paused: Mutex<Vec<u16>>,
     /// config changed and needs saving
     pub dirty: std::sync::atomic::AtomicBool,
     notify: Box<dyn Fn() + Send + Sync>,
@@ -186,6 +192,7 @@ impl Registry {
             devs: Default::default(),
             txs: Default::default(),
             plain: Default::default(),
+            paused: Default::default(),
             dirty: Default::default(),
             notify,
         })
@@ -305,7 +312,12 @@ fn rescan(ctx: &Arc<Ctx>, api: &mut HidApi, running: &mut HashMap<String, Runnin
     let devs = hid::enumerate(api);
     let mut seen: Vec<String> = Vec::new();
     let mut plain = Vec::new();
+    let paused = ctx.reg.paused.lock().unwrap().clone();
     for d in &devs {
+        // a maker's firmware updater has the device; its thread stops below
+        if paused.contains(&d.vid) {
+            continue;
+        }
         let mut handled = false;
         if d.vid == 0x046D && (d.has_page(0xFF00) || d.has_page(0xFF43)) {
             handled = true;
@@ -389,7 +401,7 @@ fn plain_device(d: &PhysDev) -> Option<Plain> {
     } else {
         return None;
     };
-    Some(Plain { name: d.product.clone(), vid: d.vid, pid: d.pid, what: what.into() })
+    Some(Plain { name: d.product.clone(), vid: d.vid, pid: d.pid, what: what.into(), release: d.release })
 }
 
 /// HID++ endpoints on a Logitech device: (key, device index, wireless pid).

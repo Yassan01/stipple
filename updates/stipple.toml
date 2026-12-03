@@ -11,14 +11,59 @@
 # url = "https://github.com/Yassan01/stipple/releases/tag/v0.2.0"
 # notes = "What changed, in one line."
 
-# Firmware: Stipple only announces it; it's flashed with the maker's tool.
-# `match` is the VID:PID shown on the device's Device tab, and `version` is
-# compared number by number with what the device reports.
+# Firmware catalog. Every connected device gets the entry that fits it best:
+# its own VID:PID (shown on its Device tab, or under Other devices) before its
+# maker's "VID:*". `version` is the latest one, compared number by number with
+# what the device reports: HID++ and VIA devices say it, any other device has
+# its USB revision (shown under Other devices). Leave `version` out when the
+# maker's updater finds out by itself; then there's no notification, only the
+# way to update on the device's page.
+#
+# method = "tool"  the maker's updater for Windows. Stipple downloads it,
+#                  checks size, SHA-256 and who signed it, lets go of the
+#                  maker's devices, starts it and picks them up again when it
+#                  closes. `stipple --check-updates` prints the sha256, size
+#                  and signer to fill in.
+#          "web"   an updater page (WebHID: Chrome, Edge; Firefox users get Edge)
+#          "app"   only inside the maker's own app; `url` is where to get it
+#          "page"  a download page
+#
+# Logitech HID++ devices can also name Logitech's own firmware package, the
+# .depot G HUB downloads from Logitech's update server (its address is in
+# C:\ProgramData\LGHUB\current.json while G HUB is installed):
+#   package = { url = "https://updates.ghub.logitechg.com/depots/…/….depot", sha256 = "…", size = 12345 }
+# Stipple downloads it when asked (a button on the device's page), keeps it
+# only if it matches sha256 and size, and checks it against the device. It is
+# never put in this repository. `stipple --check-updates` reads it and prints
+# the sha256 and size to fill in, and the firmware version inside.
+#
 # [[firmware]]
-# match = "046D:0AB5"
-# version = "U1 38.00.B0140"
-# url = "https://support.logi.com/hc/en-us/articles/360059641133"
-# notes = "G733 headset firmware."
+# match = ["1234:5678"]
+# name = "Some mouse"
+# version = "1.04"
+# method = "tool"
+# url = "https://example.com/some-mouse-fw-1.04.exe"
+# sha256 = "…"
+# size = 1234567
+# signer = "Example Inc."
+# args = []
+# notes = "What it fixes, in one line."
+
+[[firmware]]
+match = "3434:*"
+name = "Keychron"
+method = "web"
+url = "https://launcher.keychron.com/"
+notes = "Keychron Launcher shows the installed and the latest version and flashes it. Use the USB cable; the first time, Windows may ask for the QMK driver."
+
+[[firmware]]
+match = ["046D:4086", "046D:C090"]
+name = "G703 LIGHTSPEED"
+version = "22.02.15"
+method = "app"
+url = "https://support.logi.com/hc/en-us/articles/360059641133"
+package = { url = "https://updates.ghub.logitechg.com/depots/62b496d1-d0a3-4218-b7a8-1fab4b5fccbb/g703_hero_dfu.depot", sha256 = "94ebfb76dadae898a9a80e23fefa23aa2446237fe5cd103b24738aed48754283", size = 86347 }
+notes = "Logitech publishes it through G HUB. Stipple can install Logitech's package itself over the USB cable."
 
 [[driver]]
 id = "keychron-k10-he-ansi"
@@ -47,10 +92,10 @@ sha256 = "ef8edbb1f49a596c79825e8d436b32a39a379953e42eec1e059fd1e2b8489ec0"
 [[driver]]
 id = "logitech-g703"
 name = "G703 LIGHTSPEED"
-version = 1
-match = ["046D:4086", "046D:C087"]
+version = 2
+match = ["046D:4086", "046D:C090", "046D:C087"]
 url = "https://raw.githubusercontent.com/Yassan01/stipple/main/devices/logitech-g703.toml"
-sha256 = "f9c5bb3969b9fae6b3304229aec53dd2deef505d555692860bf8b51840c2e683"
+sha256 = "07f92d9a0f1986a0460b9b20cfbb18bc5ad76e2c5008738952375e1e787c0f25"
 
 [[driver]]
 id = "logitech-g733"

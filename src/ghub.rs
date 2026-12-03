@@ -241,7 +241,7 @@ pub fn import(c: &mut Config) -> Result<Vec<String>, String> {
 }
 
 /// Just enough JSON for G HUB's settings document.
-mod json {
+pub(crate) mod json {
     #[derive(Debug)]
     pub enum J {
         Null,

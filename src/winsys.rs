@@ -146,6 +146,10 @@ pub fn apps_light() -> bool {
 
 // ---- processes ----
 
+/// G HUB's processes that talk to devices (lghub_updater is a Windows service
+/// that runs whether or not G HUB does).
+pub const GHUB: [&str; 3] = ["lghub.exe", "lghub_agent.exe", "lghub_system_tray.exe"];
+
 pub fn process_running(names: &[&str]) -> bool {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
@@ -208,6 +212,58 @@ pub fn trim_memory() {
 pub fn open(target: &str) {
     unsafe {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(target).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Opens a web updater. Those talk to the device through WebHID, which
+/// Chrome, Edge and other Chromium browsers have and Firefox doesn't, so with
+/// a Firefox-family default browser it opens in Edge instead.
+pub fn open_webhid(url: &str) {
+    let k = wide("Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice");
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * 2) as u32;
+    let prog = unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), wide("ProgId").as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut size) == ERROR_SUCCESS {
+            from_wide(&buf).to_lowercase()
+        } else {
+            String::new()
+        }
+    };
+    if ["firefox", "librewolf", "waterfox", "floorp", "zen"].iter().any(|b| prog.contains(b)) {
+        open(&format!("microsoft-edge:{url}"));
+    } else {
+        open(url);
+    }
+}
+
+/// Starts a program, with the admin prompt if it asks for one, and waits
+/// until it closes. Err when it didn't start (also when the prompt was
+/// declined).
+pub fn run_and_wait(path: &std::path::Path, args: &[String]) -> Result<u32, String> {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use windows_sys::Win32::UI::Shell::*;
+    let params: Vec<String> = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect();
+    let (verb, file, params) = (wide("open"), wide(&path.display().to_string()), wide(&params.join(" ")));
+    unsafe {
+        CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut sei) == 0 {
+            let e = GetLastError();
+            return Err(if e == ERROR_CANCELLED { "The updater wasn't allowed to start".into() } else { format!("The updater didn't start (error {e})") });
+        }
+        let mut code = 0u32;
+        if !sei.hProcess.is_null() {
+            WaitForSingleObject(sei.hProcess, INFINITE);
+            GetExitCodeProcess(sei.hProcess, &mut code);
+            CloseHandle(sei.hProcess);
+        }
+        Ok(code)
     }
 }
 

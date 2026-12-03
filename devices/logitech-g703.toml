@@ -1,7 +1,8 @@
 id = "logitech-g703"
-version = 1
-# Lightspeed wireless id, and the USB id when the cable is plugged in
-match = ["046D:4086", "046D:C087"]
+version = 2
+# Lightspeed wireless id, and the USB ids with the cable plugged in (C090 is
+# the HERO version, as G HUB's firmware package lists it)
+match = ["046D:4086", "046D:C090", "046D:C087"]
 name = "G703 LIGHTSPEED"
 kind = "mouse"
 link = "Lightspeed"

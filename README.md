@@ -6,11 +6,11 @@ of the way when you close the window.
 
 | | Stipple (measured) | G HUB (same PC) |
 |---|---|---|
-| Install | one 9.4 MB `.exe` (1 MB of it is the headset voice), no installer, no services, no drivers | 3 background processes |
+| Install | one 9.5 MB `.exe` (1 MB of it is the headset voice), no installer, no services, no drivers | 3 background processes |
 | Memory, window open | 26 MB working set / 9 MB private | — |
 | Memory, in the tray | 13 MB at start, **under 1 MB** after the window has been closed once | 233 MB |
 | CPU when idle | 0 (event driven, no polling loop) | |
-| Network | only the optional daily update check (plus one lookup when you plug in a device it has no file for) | |
+| Network | only the optional daily update check (plus one lookup when you plug in a device it has no file for, a maker's updater when you click Update, and Logitech's firmware package when you click Download) | |
 
 ## Supported devices
 
@@ -19,7 +19,7 @@ of the way when you close the window.
 | Logitech G703 LIGHTSPEED (and other HID++ 2.0 mice) | HID++ over the receiver or USB | DPI stages, polling rate, button actions (DPI cycle / shift, media, back/forward…), lighting, battery |
 | Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting, battery; the mute and power buttons (mic mute with the headset's own beeps, battery level read out in the headset, or media keys) and G HUB's low-battery warning |
 | Keychron K10 HE (ISO and ANSI) and other VIA keyboards | VIA + Keychron analog extensions | actuation point (all keys or per key), rapid trigger, snap tap (SOCD), onboard profile slot, keymap on every layer, RGB |
-| Anything else | — | listed under **Other devices** |
+| Anything else | — | listed under **Other devices**, with firmware updates when the catalog knows the device or its maker |
 
 Pages are built from what a device reports about itself, so another HID++
 mouse or VIA keyboard gets the same pages without code changes. What a device
@@ -52,7 +52,9 @@ Command line:
 | `--mic <device>` | flip the mute of that microphone in Windows, like a headset button set to *Mic mute* |
 | `--ghub` | print what an import from G HUB would set (changes nothing) |
 | `--log <file>` | with the app itself: write what the devices send and what Stipple does with it (button presses, prompts) to `file` |
-| `--check-updates [url]` | validate an update list (default: the official one) |
+| `--check-updates [url]` | validate an update list (default: the official one): device files and makers' firmware updaters are downloaded and checked, never started |
+| `--dfu [file.depot]` | for every Logitech device: checks Logitech's firmware package (the ones on this PC, or that `.depot` file) against it and lists each step of the update Stipple would do; read requests only, nothing is sent that changes a device |
+| `--flash [--reinstall] [file.depot]` | updates the Logitech device on its USB cable whose package is ready, printing each step; `--reinstall` writes the same version again. Quit the app first. Writes firmware to the device |
 
 Profiles: every setting you change is saved into the active profile. Other
 profiles start from *Default* and only store what differs. Link apps
@@ -73,8 +75,23 @@ repository on GitHub:
   restart. Plug in a device Stipple has no file for and it looks in the list
   right away (once a week per device). Turn off *Install device files by
   themselves* to get a notification and an Install button instead.
-- **Device firmware**: you get a notification and a link. Firmware is flashed
-  with the maker's tool.
+- **Device firmware**: the list is also a firmware catalog. It gives, per
+  device or for everything from one maker, the latest version and how it
+  gets flashed. Stipple compares that with what the device reports (HID++
+  and VIA devices say it; any other device has its USB revision). If the
+  device is behind you get a notification, and its page has one button:
+  - *Update*: Stipple downloads the maker's updater for Windows. It checks
+    the size, the SHA-256 and who signed it (Authenticode) against the list,
+    lets go of that maker's devices and starts it. When the updater closes,
+    Stipple picks the devices up again and reads the new version. A file
+    that fails any check is never started.
+  - *Open updater*: for makers with a web updater, such as Keychron
+    Launcher. It opens in Chrome or Edge, which can talk to the device
+    (WebHID); with Firefox as the default browser it opens in Edge.
+  - *Open page*: for firmware that only comes inside the maker's own app,
+    or as a download page. Logitech ships G-series firmware only through
+    G HUB; for its HID++ devices Stipple can install Logitech's package
+    itself (see below).
 - **Stipple itself**: you get a notification and a download link.
 
 The check is one HTTPS GET of a small text file; nothing about you or your
@@ -82,14 +99,64 @@ devices is sent. Turn off *Settings › Updates › Check for updates* to keep
 Stipple offline, or put another address (`https://` or `file:///`) in
 *Update source*.
 
+### Logitech firmware without G HUB
+
+Logitech's HID++ mice and keyboards update themselves the same way. The
+device restarts into its bootloader through *DfuControlSigned* (0x00C2) and
+takes the image there through *Dfu* (0x00D0), in 16-byte packets. It checks
+Logitech's signature before it runs the new firmware. The bootloader itself
+isn't replaced, so an interrupted update leaves the device in update mode,
+ready to be flashed again. This is the procedure fwupd uses on Linux.
+
+How Stipple does it:
+
+- The device page shows the bootloader version and whether the device has an
+  update mode.
+- It gets Logitech's own package without G HUB. The update list names the
+  package on Logitech's update server (the `.depot` file G HUB downloads)
+  with its SHA-256 and size. *Download* on the device page fetches it from
+  Logitech, never from this repository, and keeps it in
+  `%LOCALAPPDATA%\Stipple\firmware` only if it matches. Where G HUB is still
+  installed, its download folder (`ProgramData\LGHUB\depots`) is read too.
+- A `.depot` is one file holding the whole package: a short header listing
+  the files, then each file after its length. Stipple reads it in memory and
+  refuses one that is cut short, has bytes left over, or names a file outside
+  the package.
+- It checks the package against the device. The image must match the
+  package's SHA-256 and be a whole, signed image with its block lengths
+  adding up. It must be for the running firmware entity and the same product
+  line (`MPM22_D0` for an `MPM 22.xx` mouse).
+- When the package is newer and the device is on its USB cable, the device
+  page has *Update* (a second click confirms). Stipple lets go of Logitech
+  devices, checks the device once more, restarts it into update mode, sends
+  the image packet by packet (each one acknowledged) and restarts it into
+  the new firmware, then reads back what it runs. G HUB must not be running
+  meanwhile. Only update mode through *DfuControlSigned* is driven; the
+  unsigned *DfuControl* (it waits for a button press on the device) and Bolt
+  receivers aren't yet. Updates through a wireless receiver aren't done.
+- If an update is interrupted, the device comes back in update mode under
+  its bootloader's product ID (`046D:AAF6` for the G703). Its page then
+  offers *Finish the firmware update* with the package that names that
+  bootloader.
+- `stipple --dfu` prints the whole plan: every check, the packets it would
+  send, and why it wouldn't send them now. Two reasons are the same version,
+  or a package that only allows updates over the USB cable.
+  `stipple --flash` does the update from the command line (with the app
+  closed); `--reinstall` writes the same version again.
+
 ### Publishing an update
 
 1. Change a file in [devices/](devices/) and raise its `version`, or edit
-   [updates/extra.toml](updates/extra.toml) (new Stipple release, new firmware).
+   [updates/extra.toml](updates/extra.toml) (new Stipple release, firmware
+   catalog; the file explains each field).
 2. Regenerate the list, which fills in checksums:
    `powershell -ExecutionPolicy Bypass -File updates\make-manifest.ps1`
 3. Commit and push. Check what clients will see with
-   `stipple --check-updates` (it downloads every device file and verifies it).
+   `stipple --check-updates`. It downloads every device file, maker's
+   updater and Logitech package and checks them. For a new updater entry it
+   prints the `sha256`, `size` and `signer` to paste into extra.toml; for a
+   package, the `sha256`, `size` and the firmware version inside. It never
+   starts an updater and keeps nothing.
 
 To try a list before pushing it, run `make-manifest.ps1 -Local` and paste the
 `file:///` address it prints into *Update source*.
@@ -147,6 +214,27 @@ Checked on real hardware (G703 over LIGHTSPEED, G733, K10 HE ISO):
   microphone through Windows, and installing a newer device file by itself.
 - The G733's buttons once Stipple has them: G1 is the mute button, G2 the
   power button, and a power-button press reads the battery out in the headset.
+- The firmware catalog, against a local list: the G703 shows as up to date
+  (22.02.15, the version G HUB has), the K10 gets Keychron Launcher, and a
+  test updater was downloaded, checked (SHA-256, signer) and run while
+  Stipple let go of the keyboard. Unsigned files, wrong checksums and the
+  wrong signer are refused.
+- The Logitech firmware dry run on the G703. G HUB's 22.02.15 package passes
+  every check: SHA-256, signed image, entity 1 (the running MPM firmware;
+  entity 0 is the BL1 05.02 bootloader) and product line. The mouse reports
+  update mode available through 0x00C2. Nothing would be sent: it's the same
+  version, and the package needs the USB cable.
+- Logitech's G703 `.depot` (22.02.15, 86,347 bytes, from Logitech's update
+  server) holds exactly the 23 files G HUB unpacked from it. Read straight
+  from the `.depot`, it passes the same checks. The device page's *Download*
+  saved it under its SHA-256, a copy with one byte changed was refused, and
+  `--check-updates` reports a wrong checksum or version in the list.
+- A real firmware update without G HUB: `stipple --flash --reinstall` wrote
+  Logitech's 22.02.15 package to the G703 over its USB cable. It entered
+  update mode in 3 s, all 4,918 packets were acknowledged in 40 s, the mouse
+  accepted Logitech's signature and came back running MPM 22.02.B0015, 46 s
+  in all. The app's *Update* button runs the same code; it shows only for a
+  newer package, so it hasn't been clicked on hardware yet.
 
 Written to the protocol but **not yet confirmed by eye or ear** on the devices:
 whether the LEDs visibly follow, the G733 EQ write and sidetone writes. If one

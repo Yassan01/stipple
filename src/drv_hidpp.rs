@@ -178,9 +178,15 @@ impl Dev {
                 self.st.name = n;
             }
         }
-        if let Ok(fw) = self.h.firmware() {
-            if let Some((_, s)) = fw.iter().find(|f| f.0 == 0) {
-                self.st.firmware = s.clone();
+        if self.h.has(feat::FW_VERSION) {
+            // read only: entities, product IDs, update mode
+            self.st.fwinfo = self.h.fw_info().ok();
+            let app = self.st.fwinfo.as_ref().and_then(|i| i.app_entity);
+            if let Ok(fw) = self.h.firmware() {
+                let running = app.and_then(|i| fw.get(i as usize)).or_else(|| fw.iter().find(|f| f.0 == 0));
+                if let Some((_, s)) = running {
+                    self.st.firmware = s.clone();
+                }
             }
         }
         let has_dpi = self.h.has(feat::ADJUSTABLE_DPI);

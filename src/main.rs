@@ -4,6 +4,7 @@
 mod audio;
 mod config;
 mod descriptor;
+mod dfu;
 mod devices;
 mod drv_hidpp;
 mod drv_via;
@@ -21,6 +22,23 @@ mod winsys;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--flash") {
+        // the Logitech firmware update itself; writes to the device
+        winsys::attach_console();
+        if let Some(p) = args.iter().position(|a| a == "--log").and_then(|i| args.get(i + 1)) {
+            tracelog::open(p);
+        }
+        let depot = args.iter().find(|a| a.to_lowercase().ends_with(".depot")).map(std::path::PathBuf::from);
+        probe::flash(args.iter().any(|a| a == "--reinstall"), depot.as_deref());
+        return;
+    }
+    if args.iter().any(|a| a == "--dfu") {
+        // what a Logitech firmware update would do; reads only
+        winsys::attach_console();
+        let depot = args.iter().position(|a| a == "--dfu").and_then(|i| args.get(i + 1)).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from);
+        print!("{}", probe::dfu(depot.as_deref()));
+        return;
+    }
     if args.iter().any(|a| a == "--probe") {
         winsys::attach_console();
         print!("{}", probe::run());

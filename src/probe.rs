@@ -296,3 +296,140 @@ pub fn call(args: &[String]) -> String {
     let mut h = Hidpp::new(link, idx as u8);
     format!("{:04X} fn{func:X} {:02X?} -> {:02X?}\n", f, bytes, h.call(f as u16, func as u8, &bytes))
 }
+
+/// A Logitech HID++ 2.0 device as the firmware commands see it.
+struct LogiDev {
+    name: String,
+    vid: u16,
+    /// the product ID it's reachable under now
+    pid: u16,
+    /// on its cable (HID++ index 0xFF), not behind a receiver
+    wired: bool,
+    firmware: String,
+    info: hidpp::FwInfo,
+}
+
+/// Every Logitech HID++ 2.0 device that answers, with its firmware
+/// information. Read requests only. Problems are written to `o`.
+fn logitech_devices(o: &mut String) -> Vec<LogiDev> {
+    let mut out = Vec::new();
+    let mut api = match { #[allow(deprecated)] HidApi::new_without_enumerate() } {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = writeln!(o, "hidapi: {e}");
+            return out;
+        }
+    };
+    let devs = hid::enumerate(&mut api);
+    for d in devs.iter().filter(|d| d.vid == 0x046D && (d.has_page(0xFF00) || d.has_page(0xFF43))) {
+        let Some((w, reads)) = hidpp_paths(d) else { continue };
+        let receiver = d.product.to_lowercase().contains("receiver");
+        let slots: Vec<u8> = if receiver { (1..=6).collect() } else { vec![0xFF] };
+        for idx in slots {
+            let Some(link) = Link::open(&api, &w, &reads, None) else { continue };
+            let mut h = Hidpp::new(link, idx);
+            // a sleeping mouse answers late
+            let pr = h.ping().or_else(|_| h.request_t(0, 1, &[0, 0, 0x5A], std::time::Duration::from_millis(2500)).map(|r| (r[0], r[1])));
+            if !matches!(pr, Ok((maj, _)) if maj >= 2) {
+                continue;
+            }
+            let name = h.name().unwrap_or_else(|_| d.product.clone());
+            let info = match h.fw_info() {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = writeln!(o, "{name}: no firmware information ({e:?})\n");
+                    continue;
+                }
+            };
+            let fw = h.firmware().unwrap_or_default();
+            let firmware = info.app_entity.and_then(|i| fw.get(i as usize)).map(|f| f.1.clone()).unwrap_or_default();
+            // through a receiver it's reachable under its wireless ID
+            let pid = if idx == 0xFF { d.pid } else { info.models.first().copied().unwrap_or(d.pid) };
+            out.push(LogiDev { name, vid: d.vid, pid, wired: idx == 0xFF, firmware, info });
+        }
+    }
+    out
+}
+
+/// The plan for one device: against the packages on this PC, or `depot`.
+fn plan_for(d: &LogiDev, depot: Option<&std::path::Path>) -> crate::dfu::Plan {
+    let t = crate::dfu::Target { name: &d.name, vid: d.vid, pid: d.pid, firmware: &d.firmware, info: &d.info };
+    match depot {
+        Some(path) => {
+            let mut ids = d.info.models.clone();
+            ids.push(d.pid);
+            match crate::dfu::from_file(path, d.vid, &ids) {
+                Ok(pkgs) => crate::dfu::plan_with(&t, &pkgs, &[]),
+                Err(e) => crate::dfu::plan_with(&t, &[], &[format!("{}: {e}", path.display())]),
+            }
+        }
+        None => crate::dfu::plan(&t),
+    }
+}
+
+/// `stipple --dfu`: for every Logitech device, the firmware update Stipple
+/// would do, checked against Logitech's package on this PC. Read requests
+/// only; nothing is sent that changes a device.
+/// `depot`: check that .depot file instead of the packages on this PC.
+pub fn dfu(depot: Option<&std::path::Path>) -> String {
+    let mut o = String::new();
+    let devs = logitech_devices(&mut o);
+    for d in &devs {
+        for line in plan_for(d, depot).lines {
+            let _ = writeln!(o, "{line}");
+        }
+        let _ = writeln!(o);
+    }
+    if devs.is_empty() {
+        o.push_str("No Logitech HID++ 2.0 device answered.\n");
+    }
+    o
+}
+
+/// `stipple --flash`: updates the Logitech device on its USB cable whose
+/// package is ready (newer, or the device waits in update mode). With
+/// `reinstall` the same version is written again. Prints as it goes.
+pub fn flash(reinstall: bool, depot: Option<&std::path::Path>) {
+    // also keeps the app from starting while this runs
+    if crate::winsys::already_running() {
+        println!("Stipple is running and talks to your devices. Quit it first (stipple --quit), then run this again.");
+        return;
+    }
+    let mut o = String::new();
+    let devs = logitech_devices(&mut o);
+    print!("{o}");
+    let mut todo = Vec::new();
+    for d in devs.iter().filter(|d| d.wired) {
+        let plan = plan_for(d, depot);
+        for line in &plan.lines {
+            println!("{line}");
+        }
+        println!();
+        if plan.ready || (reinstall && plan.reinstall) {
+            todo.push((d, plan));
+        }
+    }
+    let (d, plan) = match todo.len() {
+        0 => {
+            println!("Nothing to update.{}", if reinstall { "" } else { " (--reinstall writes the same version again.)" });
+            return;
+        }
+        1 => todo.remove(0),
+        _ => {
+            println!("More than one device could be updated; plug in only the one to update.");
+            return;
+        }
+    };
+    let Some(p) = plan.package.as_ref() else { return };
+    println!("Updating {} to {} over its cable. Keep it plugged in until this says it's done.", d.name, p.version);
+    let r = crate::dfu::flash(d.vid, d.pid, p, &|s, pct| {
+        // one line per 10 % while writing
+        if !s.starts_with("Writing") || pct % 10 == 0 {
+            println!("  {s}");
+        }
+    });
+    match r {
+        Ok(running) => println!("Done. {} runs {running} now.", d.name),
+        Err(e) => println!("{e}"),
+    }
+}

@@ -12,6 +12,12 @@ pub mod feat {
     pub const ROOT: u16 = 0x0000;
     pub const FEATURE_SET: u16 = 0x0001;
     pub const FW_VERSION: u16 = 0x0003;
+    // firmware update (numbers as fwupd has them)
+    pub const DFU_CONTROL: u16 = 0x00C1;
+    pub const DFU_CONTROL_SIGNED: u16 = 0x00C2;
+    pub const DFU_CONTROL_BOLT: u16 = 0x00C3;
+    pub const DFU: u16 = 0x00D0;
+    pub const RDFU: u16 = 0x00D1;
     pub const NAME: u16 = 0x0005;
     pub const BATTERY_STATUS: u16 = 0x1000;
     pub const BATTERY_VOLTAGE: u16 = 0x1001;
@@ -38,9 +44,11 @@ pub fn feature_name(id: u16) -> &'static str {
         0x0007 => "FriendlyName",
         0x0020 => "ConfigChange",
         0x0021 => "UniqueId",
-        0x00C2 => "DfuControl",
-        0x00C3 => "DfuControlSigned",
+        0x00C1 => "DfuControl",
+        0x00C2 => "DfuControlSigned",
+        0x00C3 => "DfuControlBolt",
         0x00D0 => "Dfu",
+        0x00D1 => "Rdfu",
         0x1000 => "BatteryStatus",
         0x1001 => "BatteryVoltage",
         0x1004 => "UnifiedBattery",
@@ -96,12 +104,47 @@ pub enum Error {
 
 pub type Res<T> = Result<T, Error>;
 
+/// One 0x0003 getFwInfo reply as text: "MPM 22.02.B0015".
+fn entity_text(r: &[u8; 16]) -> String {
+    let prefix: String = r[1..4].iter().filter(|c| c.is_ascii_graphic()).map(|&c| c as char).collect();
+    let build = u16::from_be_bytes([r[6], r[7]]);
+    format!("{} {:02X}.{:02X}.B{:04X}", prefix, r[4], r[5], build)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Battery {
     pub pct: u8,
     pub charging: bool,
     pub full: bool,
     pub mv: u16,
+}
+
+/// How a device takes firmware updates, as far as it says without anything
+/// being changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Dfu {
+    #[default]
+    None,
+    /// runs its firmware and can switch itself to update mode through this
+    /// feature (0x00C1 unsigned, 0x00C2 signed, 0x00C3 Bolt); `ready` is false
+    /// when it says update mode isn't available right now
+    Control { feature: u16, ready: bool },
+    /// sits in its bootloader (update mode), waiting for an image
+    Bootloader,
+    /// takes the image while running (0x00D1); Stipple doesn't speak it
+    Rdfu,
+}
+
+/// What feature 0x0003 says about a device's firmware.
+#[derive(Debug, Clone, Default)]
+pub struct FwInfo {
+    pub bootloader: String,
+    /// index of the running firmware in the 0x0003 list; a .dfu image names
+    /// the entity it replaces in its first byte
+    pub app_entity: Option<u8>,
+    /// product IDs per transport (wireless, cable), from 0x0003 getDeviceInfo
+    pub models: Vec<u16>,
+    pub dfu: Dfu,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -238,11 +281,40 @@ impl Hidpp {
         let mut v = Vec::new();
         for e in 0..n.min(8) {
             let r = self.call(feat::FW_VERSION, 1, &[e])?;
-            let prefix: String = r[1..4].iter().filter(|c| c.is_ascii_graphic()).map(|&c| c as char).collect();
-            let build = u16::from_be_bytes([r[6], r[7]]);
-            v.push((r[0], format!("{} {:02X}.{:02X}.B{:04X}", prefix, r[4], r[5], build)));
+            v.push((r[0], entity_text(&r)));
         }
         Ok(v)
+    }
+
+    /// Bootloader, running firmware entity, product IDs and update mode.
+    /// Only reads: 0x0003 functions 0 and 1, and getDfuControl (function 0
+    /// of the DfuControl feature, which fwupd also reads on every probe).
+    pub fn fw_info(&mut self) -> Res<FwInfo> {
+        let r = self.call(feat::FW_VERSION, 0, &[])?;
+        let n = r[0];
+        let models = (0..3).map(|i| u16::from_be_bytes([r[7 + 2 * i], r[8 + 2 * i]])).filter(|&m| m != 0).collect();
+        let mut info = FwInfo { models, ..Default::default() };
+        for e in 0..n.min(8) {
+            let r = self.call(feat::FW_VERSION, 1, &[e])?;
+            match r[0] {
+                // type 0 is a firmware image; bit 0 of byte 8 marks the one running
+                0 if info.app_entity.is_none() || r[8] & 1 != 0 => info.app_entity = Some(e),
+                1 => info.bootloader = entity_text(&r),
+                _ => {}
+            }
+        }
+        info.dfu = if self.has(feat::DFU) {
+            Dfu::Bootloader
+        } else if self.has(feat::RDFU) {
+            Dfu::Rdfu
+        } else if let Some(&f) = [feat::DFU_CONTROL_BOLT, feat::DFU_CONTROL_SIGNED, feat::DFU_CONTROL].iter().find(|&&f| self.has(f)) {
+            // byte 2 bit 0 set: update mode not available now (as fwupd reads it)
+            let ready = f == feat::DFU_CONTROL || self.call(f, 0, &[]).is_ok_and(|r| r[2] & 1 == 0);
+            Dfu::Control { feature: f, ready }
+        } else {
+            Dfu::None
+        };
+        Ok(info)
     }
 
     pub fn battery(&mut self) -> Res<Battery> {

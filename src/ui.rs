@@ -36,8 +36,6 @@ const EQ_PRESETS: [(&str, [i8; 10]); 4] = [
 const SOCD: [(u8, &str); 4] = [(0, "Off"), (3, "Last input"), (1, "Deeper press"), (6, "Neutral")];
 /// Windows shell processes that shouldn't flip profiles back and forth
 const SHELL: [&str; 6] = ["explorer.exe", "searchhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "lockapp.exe", "stipple.exe"];
-// lghub_updater is a Windows service that runs whether or not G HUB does.
-const GHUB: [&str; 3] = ["lghub.exe", "lghub_agent.exe", "lghub_system_tray.exe"];
 const PAGES: [&str; 4] = ["other", "profiles", "windows", "settings"];
 
 // ---------- colors ----------
@@ -203,6 +201,78 @@ impl Row {
     }
 }
 
+/// What an update check found, one line each, for the notification.
+fn update_lines(f: &updates::Found) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(a) = &f.app {
+        lines.push(format!("Stipple {}", a.version));
+    }
+    for (d, name, _) in &f.drivers {
+        lines.push(format!("{name} driver v{}", d.version));
+    }
+    for x in f.firmware.iter().filter(|x| x.newer) {
+        lines.push(format!("{} firmware {}", x.name, x.fw.version));
+    }
+    lines
+}
+
+/// Puts the versions the devices report now into the firmware entries:
+/// (anything changed, an entry became newer than the device).
+fn live_versions(f: &mut updates::Found, devs: &[DevState]) -> (bool, bool) {
+    let (mut changed, mut newly) = (false, false);
+    for x in f.firmware.iter_mut() {
+        let Some(d) = devs.iter().find(|d| !d.firmware.is_empty() && format!("{:04X}:{:04X}", d.vid, d.pid) == x.dev) else { continue };
+        if d.firmware == x.cur {
+            continue;
+        }
+        let was = x.newer;
+        x.cur = d.firmware.clone();
+        x.newer = !x.fw.version.is_empty() && updates::newer(&x.fw.version, &x.cur);
+        changed = true;
+        newly |= x.newer && !was;
+    }
+    (changed, newly)
+}
+
+/// The firmware row for one device's catalog entry (index `i` in
+/// `Found::firmware`); `who` names the device where the page doesn't.
+fn fw_row(i: usize, x: &updates::FwFound, job: Option<&(String, String)>, who: Option<&str>) -> Row {
+    use updates::Method;
+    let f = &x.fw;
+    let id = format!("upd.fw.{i}");
+    // "K10 HE firmware …" in lists, "Firmware …" on the device's own page
+    let title = |rest: String| match who {
+        Some(w) => format!("{w} firmware{rest}"),
+        None => format!("Firmware{rest}"),
+    };
+    if let Some((_, status)) = job.filter(|j| j.0 == x.dev) {
+        return Row::button(&id, &title(" update".into()), status, "Updating…", false).enabled(false);
+    }
+    let how = match f.method() {
+        Method::Tool => format!("Stipple downloads the updater, checks that it's the one signed by {}, and starts it.", f.signer.trim()),
+        Method::Web => "It runs in the maker's updater page, in Chrome or Edge.".to_string(),
+        Method::App if f.notes.trim().is_empty() => "The maker ships it only inside its own app.".to_string(),
+        Method::App => String::new(),
+        Method::Page => String::new(),
+    };
+    let known = !f.version.is_empty() && !x.cur.is_empty();
+    let (label, lead) = if x.newer {
+        (title(format!(" {} is out", f.version)), format!("Installed: {}.", x.cur))
+    } else if known {
+        (title(" is up to date".into()), format!("{} is the latest.", f.version))
+    } else {
+        (title(" updates".into()), String::new())
+    };
+    let button = match f.method() {
+        Method::Tool if x.newer => "Update",
+        Method::Tool => "Run updater",
+        Method::Web => "Open updater",
+        Method::App | Method::Page => "Open page",
+    };
+    let sub: Vec<&str> = [lead.as_str(), f.notes.trim(), how.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+    Row::button(&id, &label, &sub.join(" "), button, x.newer)
+}
+
 #[derive(Default)]
 struct Hero {
     label: String,
@@ -305,6 +375,8 @@ struct UiState {
     update_status: String,
     checking: bool,
     notified: String,
+    /// a maker's firmware updater being fetched or run: (device VID:PID, status)
+    fw_job: Option<(String, String)>,
     ghub: bool,
     ghub_dismissed: bool,
     ghub_import: String,
@@ -386,6 +458,12 @@ struct App {
     /// what the open sound page shows: (volume, muted)
     audio_seen: Cell<Option<(f32, bool)>>,
     audio_page: Cell<Option<Flow>>,
+    /// Logitech package check per device and firmware (reads files, so once)
+    dfu_checked: RefCell<HashMap<String, Rc<crate::dfu::Plan>>>,
+    /// the Update button was clicked once and now asks to confirm
+    dfu_confirm: Cell<bool>,
+    /// a Logitech firmware package is downloading
+    dfu_fetching: Cell<bool>,
 }
 
 thread_local! {
@@ -660,6 +738,9 @@ pub fn run(hidden: bool, view: Option<String>) {
         audio: RefCell::new(HashMap::new()),
         audio_seen: Cell::new(None),
         audio_page: Cell::new(None),
+        dfu_checked: Default::default(),
+        dfu_fetching: Cell::new(false),
+        dfu_confirm: Cell::new(false),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     if let Some(t) = tab {
@@ -886,7 +967,7 @@ impl App {
     }
 
     fn check_ghub(&self) {
-        let on = winsys::process_running(&GHUB);
+        let on = winsys::process_running(&winsys::GHUB);
         let changed = {
             let mut st = self.st.borrow_mut();
             let c = st.ghub != on;
@@ -1523,10 +1604,11 @@ impl App {
                 if let Some(i) = id.strip_prefix("upd.drv.").and_then(|n| n.parse::<usize>().ok()) {
                     self.install_driver(i);
                 } else if let Some(i) = id.strip_prefix("upd.fw.").and_then(|n| n.parse::<usize>().ok()) {
-                    let url = self.st.borrow().found.as_ref().and_then(|f| f.firmware.get(i)).map(|f| f.2.url.clone());
-                    if let Some(u) = url.filter(|u| u.starts_with("https://")) {
-                        winsys::open(&u);
-                    }
+                    self.firmware_update(i);
+                } else if id == "dfu.flash" {
+                    self.dfu_flash();
+                } else if let Some(i) = id.strip_prefix("dfu.get.").and_then(|n| n.parse::<usize>().ok()) {
+                    self.fetch_package(i);
                 }
             }
         }
@@ -1599,7 +1681,7 @@ impl App {
         }
         // every connected device: firmware checks, and device files for hardware without one
         let mut devices: Vec<(String, String, String)> = self.reg.snapshot().iter().map(|d| (format!("{:04X}:{:04X}", d.vid, d.pid), d.name.clone(), d.firmware.clone())).collect();
-        devices.extend(self.reg.plain.lock().unwrap().iter().map(|p| (format!("{:04X}:{:04X}", p.vid, p.pid), p.name.clone(), String::new())));
+        devices.extend(self.reg.plain.lock().unwrap().iter().map(|p| (format!("{:04X}:{:04X}", p.vid, p.pid), p.name.clone(), updates::usb_rev(p.release))));
         std::thread::Builder::new()
             .name("updates".into())
             .spawn(move || {
@@ -1638,16 +1720,8 @@ impl App {
                         self.install_now(d, name, true);
                     }
                 }
-                let mut lines = Vec::new();
-                if let Some(a) = &f.app {
-                    lines.push(format!("Stipple {}", a.version));
-                }
-                for (d, name, _) in &f.drivers {
-                    lines.push(format!("{name} driver v{}", d.version));
-                }
-                for (name, _, fw) in &f.firmware {
-                    lines.push(format!("{name} firmware {}", fw.version));
-                }
+                live_versions(&mut f, &self.reg.snapshot());
+                let lines = update_lines(&f);
                 let sig = lines.join("|");
                 let n = f.count();
                 let new = {
@@ -1673,6 +1747,99 @@ impl App {
                     self.show_settings_or_toast(&e);
                 }
             }
+        }
+        self.refresh();
+    }
+
+    /// A device reads its firmware version when it wakes, which can be after
+    /// the update check (a sleeping wireless mouse). Keep the firmware rows on
+    /// the live version, and announce a newer one once it's known.
+    fn fw_live(&self, devs: &[DevState]) {
+        let (lines, n) = {
+            let mut st = self.st.borrow_mut();
+            let Some(f) = st.found.as_mut() else { return };
+            let (changed, newly) = live_versions(f, devs);
+            if !changed {
+                return;
+            }
+            let n = f.count();
+            let lines = update_lines(f);
+            st.update_status = if n == 0 { "Up to date".into() } else { format!("{n} update{} available", if n == 1 { "" } else { "s" }) };
+            let sig = lines.join("|");
+            if !newly || st.notified == sig {
+                return;
+            }
+            st.notified = sig;
+            (lines, n)
+        };
+        let title = if n == 1 { "Update available".to_string() } else { format!("{n} updates available") };
+        self.balloon(&title, &lines.join("\n"), Some("settings"));
+    }
+
+    /// The firmware button: starts the maker's updater (after checking it),
+    /// or opens the web updater or download page.
+    fn firmware_update(&self, i: usize) {
+        let Some(x) = self.st.borrow().found.as_ref().and_then(|f| f.firmware.get(i).cloned()) else { return };
+        let url = x.fw.url.trim().to_string();
+        match x.fw.method() {
+            updates::Method::Web if url.starts_with("https://") => winsys::open_webhid(&url),
+            updates::Method::App | updates::Method::Page if url.starts_with("https://") => winsys::open(&url),
+            updates::Method::Tool => self.run_tool(x),
+            _ => {}
+        }
+    }
+
+    /// Downloads the maker's updater, checks it, lets go of the maker's
+    /// devices and runs it; picks them up again once it closes.
+    fn run_tool(&self, x: updates::FwFound) {
+        if self.st.borrow().fw_job.is_some() {
+            self.toast("A firmware update is already running.");
+            return;
+        }
+        self.st.borrow_mut().fw_job = Some((x.dev.clone(), "Downloading the updater…".into()));
+        self.refresh();
+        let (reg, mgr) = (self.reg.clone(), self.mgr.clone());
+        std::thread::Builder::new()
+            .name("firmware".into())
+            .spawn(move || {
+                let say = |s: String| {
+                    let _ = slint::invoke_from_event_loop(move || with_app(|a| a.fw_status(s)));
+                };
+                let r = updates::fetch_tool(&x.fw, &|p| say(format!("Downloading the updater… {p} %"))).and_then(|tool| {
+                    crate::trace!("firmware: {} checked, signed by {}", tool.path.display(), tool.signer);
+                    let vids = x.fw.vids();
+                    reg.paused.lock().unwrap().extend(&vids);
+                    let _ = mgr.send(Msg::Rescan);
+                    say(format!("Signed by {}. Stipple lets go of the device while the updater runs.", tool.signer));
+                    // the device threads hand the hardware back before the updater looks for it
+                    std::thread::sleep(Duration::from_millis(1800));
+                    let r = winsys::run_and_wait(&tool.path, &x.fw.args);
+                    drop(tool);
+                    reg.paused.lock().unwrap().retain(|v| !vids.contains(v));
+                    let _ = mgr.send(Msg::Rescan);
+                    r
+                });
+                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.fw_done(&x.name, r)));
+            })
+            .ok();
+    }
+
+    fn fw_status(&self, s: String) {
+        if let Some(j) = self.st.borrow_mut().fw_job.as_mut() {
+            j.1 = s;
+        }
+        self.refresh();
+    }
+
+    fn fw_done(&self, name: &str, r: Result<u32, String>) {
+        self.st.borrow_mut().fw_job = None;
+        match r {
+            Ok(_) => {
+                self.toast(format!("{name}: the updater closed. Stipple has the device again."));
+                // the device reports its new version once it's back
+                Timer::single_shot(Duration::from_secs(10), || with_app(|a| a.check_updates(false)));
+            }
+            Err(e) => self.toast(format!("{name}: {e}")),
         }
         self.refresh();
     }
@@ -1731,6 +1898,7 @@ impl App {
         }
         self.alerts(&devs);
         self.lookup_new_devices(&devs);
+        self.fw_live(&devs);
         self.tray_state(&devs);
         let Some(ui) = self.ui() else { return };
         self.audio_page.set(None);
@@ -1845,7 +2013,7 @@ impl App {
         let mut p = Page::default();
         let view = eff_view(&st.view, devs);
         match view.as_str() {
-            "other" => self.page_other(&mut p),
+            "other" => self.page_other(&st, &mut p),
             "profiles" => self.page_profiles(&mut st, devs, &mut p),
             "windows" => self.page_windows(&mut p),
             "settings" => self.page_settings(&st, &mut p),
@@ -2431,6 +2599,111 @@ impl App {
         });
     }
 
+    /// One line on Logitech's firmware package for this device, from the
+    /// read-only dry run (cached per device and firmware version).
+    fn dfu_plan(&self, d: &DevState, i: &crate::hidpp::FwInfo) -> Rc<crate::dfu::Plan> {
+        let k = format!("{}|{}|{:04X}|{:?}", d.key, d.firmware, d.pid, i.dfu);
+        if let Some(p) = self.dfu_checked.borrow().get(&k) {
+            return p.clone();
+        }
+        let t = crate::dfu::Target { name: &d.name, vid: d.vid, pid: d.pid, firmware: &d.firmware, info: i };
+        let p = Rc::new(crate::dfu::plan(&t));
+        self.dfu_checked.borrow_mut().insert(k, p.clone());
+        p
+    }
+
+    /// The Update button on a Logitech device's page: the first click asks to
+    /// confirm, the second writes Logitech's package to the device. Stipple
+    /// lets go of the maker's devices meanwhile and picks them up again after.
+    fn dfu_flash(&self) {
+        let Some(d) = self.cur_dev() else { return };
+        let Some(i) = d.fwinfo.clone() else { return };
+        if self.st.borrow().fw_job.is_some() {
+            self.toast("A firmware update is already running.");
+            return;
+        }
+        let plan = self.dfu_plan(&d, &i);
+        let Some(p) = plan.package.clone().filter(|_| plan.ready) else { return };
+        if !self.dfu_confirm.replace(true) {
+            self.refresh();
+            return;
+        }
+        self.dfu_confirm.set(false);
+        let (vid, pid, name) = (d.vid, d.pid, d.name.clone());
+        self.st.borrow_mut().fw_job = Some((format!("{vid:04X}:{pid:04X}"), "Starting…".into()));
+        self.refresh();
+        let (reg, mgr) = (self.reg.clone(), self.mgr.clone());
+        std::thread::Builder::new()
+            .name("dfu".into())
+            .spawn(move || {
+                let say = |s: String| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(|a| {
+                            a.toast(s.clone());
+                            a.fw_status(s);
+                        })
+                    });
+                };
+                crate::trace!("dfu: updating {name} ({vid:04X}:{pid:04X}) to {}", p.version);
+                reg.paused.lock().unwrap().push(vid);
+                let _ = mgr.send(Msg::Rescan);
+                say("Stipple lets go of the device for the update. Keep the cable plugged in.".into());
+                // the device threads close it before the update opens it
+                std::thread::sleep(Duration::from_millis(1800));
+                let r = crate::dfu::flash(vid, pid, &p, &|s, _| say(s.to_string()));
+                crate::trace!("dfu: {r:?}");
+                reg.paused.lock().unwrap().retain(|v| *v != vid);
+                let _ = mgr.send(Msg::Rescan);
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|a| {
+                        a.st.borrow_mut().fw_job = None;
+                        a.dfu_checked.borrow_mut().clear();
+                        match r {
+                            Ok(v) => {
+                                a.toast(format!("{name} runs firmware {v} now."));
+                                Timer::single_shot(Duration::from_secs(10), || with_app(|a| a.check_updates(false)));
+                            }
+                            Err(e) => a.toast(format!("{name}: {e}")),
+                        }
+                        a.refresh();
+                    })
+                });
+            })
+            .ok();
+    }
+
+    /// Downloads the Logitech firmware package the update list pins for a
+    /// device (index `i` in `Found::firmware`), so it can be checked without
+    /// G HUB. Nothing is sent to the device.
+    fn fetch_package(&self, i: usize) {
+        let Some(x) = self.st.borrow().found.as_ref().and_then(|f| f.firmware.get(i).cloned()) else { return };
+        let Some(p) = x.fw.package.clone() else { return };
+        if self.dfu_fetching.replace(true) {
+            return;
+        }
+        self.refresh();
+        std::thread::Builder::new()
+            .name("package".into())
+            .spawn(move || {
+                let r = updates::fetch_package(&p, &|_| {});
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|a| {
+                        a.dfu_fetching.set(false);
+                        a.dfu_checked.borrow_mut().clear();
+                        match r {
+                            Ok(path) => {
+                                crate::trace!("firmware package: {}", path.display());
+                                a.toast(format!("{}: Logitech's firmware package is downloaded and checked.", x.name));
+                            }
+                            Err(e) => a.toast(format!("{}: {e}", x.name)),
+                        }
+                        a.refresh();
+                    })
+                });
+            })
+            .ok();
+    }
+
     fn tab_device(&self, st: &UiState, d: &DevState, p: &mut Page) {
         let mut rows = vec![
             Row::text("Name", "", &d.name),
@@ -2439,6 +2712,19 @@ impl App {
             Row::text("Protocol", "", &d.protocol),
             Row::text("Firmware", "", if d.firmware.is_empty() { "—" } else { &d.firmware }),
         ];
+        let info = d.fwinfo.as_ref().filter(|i| i.dfu != crate::hidpp::Dfu::None);
+        if let Some(i) = info {
+            if !i.bootloader.is_empty() {
+                rows.push(Row::text("Bootloader", "Stays in place when the firmware is updated, so an interrupted update can be repeated.", &i.bootloader));
+            }
+            let mode = match i.dfu {
+                crate::hidpp::Dfu::Control { feature, ready } => format!("{} · {}", crate::hidpp::feature_name(feature), if ready { "available" } else { "not available now" }),
+                crate::hidpp::Dfu::Bootloader => "In update mode now".into(),
+                crate::hidpp::Dfu::Rdfu => "RDFU".into(),
+                crate::hidpp::Dfu::None => String::new(),
+            };
+            rows.push(Row::text("Update mode", "How the device takes new firmware over HID++.", &mode));
+        }
         if let Some(b) = d.battery {
             let t = if b.mv > 0 { format!("{} % · {} mV", b.pct, b.mv) } else { format!("{} %", b.pct) };
             rows.push(Row::text("Battery", &d.battery_src, &t));
@@ -2456,20 +2742,66 @@ impl App {
                 let (dr, _, cur) = &f.drivers[i];
                 up.push(Row::button(&format!("upd.drv.{i}"), &format!("Driver v{}", dr.version), &format!("Installed: v{cur}. {}", dr.notes), "Install", true));
             }
-            if let Some(i) = f.firmware.iter().position(|(n, _, _)| *n == d.name) {
-                let (_, cur, fw) = &f.firmware[i];
-                up.push(Row::button(&format!("upd.fw.{i}"), &format!("Firmware {}", fw.version), &format!("Installed: {cur}. Flash it with the maker's updater."), "Download", true));
-            }
         }
-        if d.desc.as_ref().is_some_and(|x| x.firmware.is_some()) {
+        let vp = format!("{:04X}:{:04X}", d.vid, d.pid);
+        let fw = st.found.as_ref().and_then(|f| f.firmware.iter().position(|x| x.dev == vp).map(|i| (i, &f.firmware[i])));
+        if let Some((i, x)) = fw {
+            up.push(fw_row(i, x, st.fw_job.as_ref(), None));
+        } else if d.desc.as_ref().is_some_and(|x| x.firmware.is_some()) {
             up.push(Row::button("fw.open", "Firmware downloads", "Firmware is flashed with the maker's own tool. Stipple lets you know when a new version is listed.", "Open", false));
+        }
+        if let Some(i) = info {
+            let plan = self.dfu_plan(d, i);
+            let have = plan.version.as_deref();
+            // the update list pins Logitech's package, and this PC has neither
+            // that file nor a package as new
+            let get = fw.filter(|(_, x)| {
+                let Some(path) = x.fw.package.as_ref().and_then(updates::package_path) else { return false };
+                let as_new = have.is_some_and(|h| !x.fw.version.is_empty() && !updates::newer(&x.fw.version, h));
+                !path.exists() && !as_new
+            });
+            if let Some((fi, x)) = get {
+                let size = x.fw.package.as_ref().map(|p| p.size).unwrap_or(0);
+                let kb = if size > 0 { format!(" ({} KB)", size.div_ceil(1024)) } else { String::new() };
+                let busy = self.dfu_fetching.get();
+                let v = if x.fw.version.is_empty() { String::new() } else { format!(" {}", x.fw.version) };
+                up.push(
+                    Row::button(
+                        &format!("dfu.get.{fi}"),
+                        "Logitech's firmware package",
+                        &format!("Stipple can download the{v} package from Logitech's update server{kb}, check its checksum and check it against the device. Nothing is sent to the device."),
+                        if busy { "Downloading…" } else { "Download" },
+                        false,
+                    )
+                    .enabled(!busy),
+                );
+            }
+            let job = st.fw_job.as_ref().filter(|j| j.0 == vp);
+            if let Some((_, status)) = job {
+                up.push(Row::button("dfu.flash", "Firmware update", status, "Updating…", false).enabled(false));
+            } else if plan.ready {
+                let v = plan.version.clone().unwrap_or_default();
+                let title = if i.dfu == crate::hidpp::Dfu::Bootloader { "Finish the firmware update".to_string() } else { format!("Firmware {v} from Logitech") };
+                let (sub, button) = if self.dfu_confirm.get() {
+                    (
+                        "Keep the USB cable plugged in until Stipple says it's done (about a minute). If the update is interrupted, the device waits in update mode and the update can be run again."
+                            .to_string(),
+                        "Confirm",
+                    )
+                } else {
+                    (plan.summary.clone(), "Update")
+                };
+                up.push(Row::button("dfu.flash", &title, &sub, button, true));
+            } else if have.is_some() || get.is_none() {
+                up.push(Row::note("Logitech's firmware package", &format!("{} stipple --dfu lists every step of the update.", plan.summary)));
+            }
         }
         if !up.is_empty() {
             p.sections.push(("Updates".into(), up));
         }
     }
 
-    fn page_other(&self, p: &mut Page) {
+    fn page_other(&self, st: &UiState, p: &mut Page) {
         p.crumb = ("Stipple".into(), "Other devices".into());
         p.title = Some((
             "Other devices".into(),
@@ -2477,12 +2809,24 @@ impl App {
             vec![],
         ));
         let plain = self.reg.plain.lock().unwrap().clone();
-        let rows: Vec<Row> = if plain.is_empty() {
-            vec![Row::note("Nothing else found", "")]
-        } else {
-            plain.iter().map(|x| Row::text(&x.name, &x.what, &format!("{:04X}:{:04X}", x.vid, x.pid))).collect()
-        };
+        let mut rows: Vec<Row> = Vec::new();
+        let mut fw = Vec::new();
+        for x in &plain {
+            let vp = format!("{:04X}:{:04X}", x.vid, x.pid);
+            let rev = updates::usb_rev(x.release);
+            let what = if rev.is_empty() { x.what.clone() } else { format!("{} · USB revision {rev}", x.what) };
+            rows.push(Row::text(&x.name, &what, &vp));
+            if let Some((i, f)) = st.found.as_ref().and_then(|f| f.firmware.iter().position(|y| y.dev == vp).map(|i| (i, &f.firmware[i]))) {
+                fw.push(fw_row(i, f, st.fw_job.as_ref(), Some(&x.name)));
+            }
+        }
+        if rows.is_empty() {
+            rows.push(Row::note("Nothing else found", ""));
+        }
         p.sections.push((String::new(), rows));
+        if !fw.is_empty() {
+            p.sections.push(("Firmware".into(), fw));
+        }
     }
 
     fn page_profiles(&self, st: &mut UiState, devs: &[DevState], p: &mut Page) {
@@ -2622,8 +2966,10 @@ impl App {
                 let what = if *cur == 0 { "New device support".to_string() } else { format!("v{cur} → v{}", d.version) };
                 up.push(Row::button(&format!("upd.drv.{i}"), &format!("{name} driver"), &format!("{what}. {}", d.notes), "Install", true));
             }
-            for (i, (name, cur, fw)) in f.firmware.iter().enumerate() {
-                up.push(Row::button(&format!("upd.fw.{i}"), &format!("{name} firmware {}", fw.version), &format!("Installed: {cur}. {}", fw.notes), "Download", true));
+            for (i, x) in f.firmware.iter().enumerate() {
+                if x.newer || st.fw_job.as_ref().is_some_and(|j| j.0 == x.dev) {
+                    up.push(fw_row(i, x, st.fw_job.as_ref(), Some(&x.name)));
+                }
             }
         }
         p.sections.push(("Updates".into(), up));
