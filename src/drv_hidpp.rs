@@ -22,13 +22,6 @@ const GKEYS: u16 = 0x8010;
 /// G-keys are handed over all at once, so the mute button has to be done here
 /// too, by muting the microphone in Windows, which is what G HUB does.
 pub const HEADSET_ACTIONS: [&str; 9] = ["Mic mute", "Battery level", "Play / pause", "Next track", "Previous track", "Volume up", "Volume down", "Mute sound", "Nothing"];
-
-/// A headset button the headset itself acts on even while Stipple has the
-/// buttons (the G733's mute button mutes the mic and beeps on its own), so
-/// Stipple leaves it alone and doesn't offer other actions for it. Set as
-/// that key's action in the device file.
-pub const OWN_KEY: &str = "Headset";
-
 pub const BUTTON_ACTIONS: [&str; 15] = [
     "Default", "Middle click", "Back", "Forward", "DPI cycle", "DPI up", "DPI down", "DPI shift (hold)",
     "Play / pause", "Next track", "Previous track", "Volume up", "Volume down", "Mute", "Disabled",
@@ -410,16 +403,12 @@ impl Dev {
                 hs.sidetone = Some(s.clamp(0, 100) as u8);
             }
             for (i, k) in hs.keys.iter_mut().enumerate() {
-                let def = default_key(desc.as_deref(), i);
-                k.1 = if def == OWN_KEY {
-                    def.into()
-                } else {
-                    w.get(&format!("key.{}", i + 1))
-                        .and_then(|v| v.str())
-                        .filter(|a| HEADSET_ACTIONS.contains(a))
-                        .map(String::from)
-                        .unwrap_or_else(|| def.into())
-                };
+                k.1 = w
+                    .get(&format!("key.{}", i + 1))
+                    .and_then(|v| v.str())
+                    .filter(|a| HEADSET_ACTIONS.contains(a))
+                    .map(String::from)
+                    .unwrap_or_else(|| default_key(desc.as_deref(), i).into());
             }
             if hs.voice.is_some() {
                 hs.voice = Some(w.get("voice").and_then(|v| v.bool()).unwrap_or(true));
@@ -519,7 +508,9 @@ impl Dev {
         let Some(hs) = &self.st.headset else { return };
         let Some((_, action)) = hs.keys.get(i) else { return };
         crate::trace!("{} key {} -> {action:?}", self.st.name, i + 1);
-        let speak = hs.voice == Some(true);
+        // a headset that beeps on mute by itself gets no tones from Stipple too
+        let beeps = self.st.desc.as_ref().is_some_and(|d| d.beeps_on_mute);
+        let speak = hs.voice == Some(true) && !beeps;
         let hint = crate::audio::hint(&self.st.name);
         use crate::winsys::media;
         match action.as_str() {
@@ -830,9 +821,6 @@ impl Dev {
 /// device file says, else G HUB's defaults (G1 mute, G2 battery).
 pub fn default_key(desc: Option<&Descriptor>, i: usize) -> &'static str {
     let named = desc.and_then(|d| d.key_actions.get(i)).map(|s| s.as_str()).unwrap_or("");
-    if named == OWN_KEY {
-        return OWN_KEY;
-    }
     HEADSET_ACTIONS.iter().find(|a| **a == named).copied().unwrap_or(match i {
         0 => "Mic mute",
         1 => "Battery level",

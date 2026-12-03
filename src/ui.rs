@@ -2148,16 +2148,14 @@ impl App {
     fn tab_headset_buttons(&self, d: &DevState, h: &crate::devices::Headset, p: &mut Page) {
         let actions: Vec<String> = strs(&drv_hidpp::HEADSET_ACTIONS);
         let mut rows = Vec::new();
+        let beeps = d.desc.as_ref().is_some_and(|x| x.beeps_on_mute);
         for (i, (name, action)) in h.keys.iter().enumerate() {
-            if action == drv_hidpp::OWN_KEY {
-                rows.push(Row::text(name, "The headset mutes the mic and beeps by itself, so Stipple leaves this button alone.", "Headset"));
-                continue;
-            }
             let sel = drv_hidpp::HEADSET_ACTIONS.iter().position(|a| a == action).map(|x| x as i32).unwrap_or(0);
-            rows.push(Row::select(&format!("key.{}", i + 1), name, "", actions.clone(), sel).enabled(d.online));
+            let sub = if beeps && action == "Mic mute" { "Mutes the mic in Windows; the headset beeps by itself" } else { "" };
+            rows.push(Row::select(&format!("key.{}", i + 1), name, sub, actions.clone(), sel).enabled(d.online));
         }
         if let Some(v) = h.voice {
-            let row = if h.keys.iter().any(|k| k.1 == "Mic mute") {
+            let row = if !beeps && h.keys.iter().any(|k| k.1 == "Mic mute") {
                 Row::toggle("voice", "Mute tones and battery warning", "Two tones when a Mic mute button turns the mic off (high, low) or back on (low, high), like G HUB, and a spoken warning under 5 % battery. The battery level button always speaks.", v)
             } else {
                 Row::toggle("voice", "Battery warning", "Says \"Battery low, please charge\" every 15 minutes under 5 %, like G HUB. The battery level button always speaks.", v)

@@ -29,6 +29,9 @@ pub struct Descriptor {
     /// by default (an action from drv_hidpp::HEADSET_ACTIONS).
     pub keys: Vec<String>,
     pub key_actions: Vec<String>,
+    /// The headset beeps by itself whenever its mic is muted or unmuted, also
+    /// when Windows does it (the G733), so Stipple plays no mute tones.
+    pub beeps_on_mute: bool,
     pub zones: Vec<String>,
     pub layer_names: Vec<String>,
     pub effects: Vec<String>,

@@ -17,7 +17,7 @@ of the way when you close the window.
 | Device | Protocol | What you can change |
 |---|---|---|
 | Logitech G703 LIGHTSPEED (and other HID++ 2.0 mice) | HID++ over the receiver or USB | DPI stages, polling rate, button actions (DPI cycle / shift, media, back/forward…), lighting, battery |
-| Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting, battery; the power button (battery level read out in the headset, or media keys) and G HUB's low-battery warning; the mute button stays with the headset, which mutes and beeps by itself |
+| Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting, battery; the mute and power buttons (mic mute with the headset's own beeps, battery level read out in the headset, or media keys) and G HUB's low-battery warning |
 | Keychron K10 HE (ISO and ANSI) and other VIA keyboards | VIA + Keychron analog extensions | actuation point (all keys or per key), rapid trigger, snap tap (SOCD), onboard profile slot, keymap on every layer, RGB |
 | Anything else | — | listed under **Other devices** |
 
@@ -102,9 +102,9 @@ The headset prompts follow G HUB's set: the battery level in 10 % steps,
 A headset button set to *Mic mute* mutes the microphone in Windows and gives
 two soft tones like G HUB: high then low when the mic goes off, low then high
 when it comes back (D5 and G4, each fading out like a small bell; made in
-code, not stored). The G733 doesn't need this: its mute button mutes the mic
-and beeps by itself even while Stipple has the buttons, so Stipple leaves that
-one to the headset.
+code, not stored). The G733 gets no tones from Stipple: it plays its own
+mute and unmute beeps whenever Windows mutes its mic, so its mute button
+sounds exactly as it does with G HUB.
 
 To read the power button, Stipple takes the headset's buttons over (HID++
 0x8010, all or nothing). A headset switched off and on forgets that without
