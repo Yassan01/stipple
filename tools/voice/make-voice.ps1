@@ -95,7 +95,7 @@ public static class Clip {
     int fade = rate * 5 / 1000;
     for (int i = 0; i < fade && i < y.Count; i++) { y[i] *= i / (float)fade; y[y.Count - 1 - i] *= i / (float)fade; }
     float peak = 0; foreach (float v in y) peak = Math.Max(peak, Math.Abs(v));
-    float gain = peak > 0 ? 0.6f / peak : 1f;                  // peaks at -4.4 dBFS
+    float gain = peak > 0 ? 0.38f / peak : 1f;                 // peaks at -8.4 dBFS
     int lead = rate * 120 / 1000, tail = rate * 60 / 1000;     // the headset wakes up on the first samples
     var pcm = new short[lead + y.Count + tail];
     for (int i = 0; i < y.Count; i++) pcm[lead + i] = (short)Math.Max(-32767, Math.Min(32767, y[i] * gain * 32767));

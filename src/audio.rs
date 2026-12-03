@@ -240,7 +240,8 @@ static SPEAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// short-lived thread.
 pub fn prompt(p: Prompt, hint: String) {
     std::thread::spawn(move || {
-        speak_prompt(p, &hint);
+        let log = speak_prompt(p, &hint);
+        crate::trace!("prompt {p:?} on {hint:?}: {}", log.trim_end().replace('\n', "; "));
         crate::winsys::trim_memory();
     });
 }
@@ -310,7 +311,9 @@ fn tones(muted: bool) -> Vec<u8> {
 /// way it went.
 pub fn toggle_mic(hint: String, speak: bool) {
     std::thread::spawn(move || {
-        if let (Some(m), true) = (toggle_mic_now(&hint), speak) {
+        let m = toggle_mic_now(&hint);
+        crate::trace!("mic on {hint:?}: muted {m:?}");
+        if let (Some(m), true) = (m, speak) {
             speak_prompt(if m { Prompt::MicMuted } else { Prompt::MicOn }, &hint);
         }
         crate::winsys::trim_memory();

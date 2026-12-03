@@ -17,7 +17,7 @@ of the way when you close the window.
 | Device | Protocol | What you can change |
 |---|---|---|
 | Logitech G703 LIGHTSPEED (and other HID++ 2.0 mice) | HID++ over the receiver or USB | DPI stages, polling rate, button actions (DPI cycle / shift, media, back/forward…), lighting, battery |
-| Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting, battery; the mute and power buttons (mic mute, battery level read out in the headset, or media keys), G HUB's mute tones and low-battery warning |
+| Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting, battery; the power button (battery level read out in the headset, or media keys) and G HUB's low-battery warning; the mute button stays with the headset, which mutes and beeps by itself |
 | Keychron K10 HE (ISO and ANSI) and other VIA keyboards | VIA + Keychron analog extensions | actuation point (all keys or per key), rapid trigger, snap tap (SOCD), onboard profile slot, keymap on every layer, RGB |
 | Anything else | — | listed under **Other devices** |
 
@@ -49,8 +49,9 @@ Command line:
 | `--call <vid:pid> <index> <feature> <fn> [bytes…]` | send one HID++ request and print the reply, all hex (for protocol work; can write) |
 | `--say "<text>" [device]` | say `text` through the sound device whose name contains `device`; a prompt name (`battery_50`, `mic_muted`) plays that prompt |
 | `--voice [folder]` | list the headset prompts built into this copy and save them as WAV files in `folder` to listen to (plays nothing) |
-| `--mic <device>` | flip the mute of that microphone, like the headset's mute button |
+| `--mic <device>` | flip the mute of that microphone in Windows, like a headset button set to *Mic mute* |
 | `--ghub` | print what an import from G HUB would set (changes nothing) |
+| `--log <file>` | with the app itself: write what the devices send and what Stipple does with it (button presses, prompts) to `file` |
 | `--check-updates [url]` | validate an update list (default: the official one) |
 
 Profiles: every setting you change is saved into the active profile. Other
@@ -97,15 +98,17 @@ To try a list before pushing it, run `make-manifest.ps1 -Local` and paste the
 
 The headset prompts follow G HUB's set: the battery level in 10 % steps,
 "full" and "low" (on a power-button press, and every 15 minutes under 5 %).
-The mute button gives two soft tones like G HUB: high then low when the mic
-goes off, low then high when it comes back (D5 and G4, each fading out like a
-small bell; made in code, not stored).
 
-Why not the headset's own beeps: the G733 makes them itself only while its
-firmware handles the buttons. To read the power button (battery level),
-Stipple has to take both buttons over (HID++ 0x8010 is all or nothing), and
-then the firmware stays silent. Left alone, neither button sends anything a
-program can see; only the volume wheel does.
+A headset button set to *Mic mute* mutes the microphone in Windows and gives
+two soft tones like G HUB: high then low when the mic goes off, low then high
+when it comes back (D5 and G4, each fading out like a small bell; made in
+code, not stored). The G733 doesn't need this: its mute button mutes the mic
+and beeps by itself even while Stipple has the buttons, so Stipple leaves that
+one to the headset.
+
+To read the power button, Stipple takes the headset's buttons over (HID++
+0x8010, all or nothing). A headset switched off and on forgets that without
+saying so, so Stipple asks again every 30 seconds while the headset is on.
 
 The spoken prompts are short WAV clips in
 [assets/voice/](assets/voice/), recorded once with the open-source neural
@@ -142,13 +145,13 @@ Checked on real hardware (G703 over LIGHTSPEED, G733, K10 HE ISO):
 
 - Importing G HUB's settings (read from its settings.db), muting the G733's
   microphone through Windows, and installing a newer device file by itself.
+- The G733's buttons once Stipple has them: G1 is the mute button, G2 the
+  power button, and a power-button press reads the battery out in the headset.
 
 Written to the protocol but **not yet confirmed by eye or ear** on the devices:
-whether the LEDs visibly follow, the G733 EQ write, sidetone writes, and which
-G733 button is G1 and which is G2 (G HUB's defaults say G1 = mute, G2 = power;
-swap them under *Buttons* if they come out the other way round). If one of
-them does nothing, `--listen` plus the setting you changed is the quickest way
-to see why.
+whether the LEDs visibly follow, the G733 EQ write and sidetone writes. If one
+of them does nothing, `--listen` (or `--log`) plus the setting you changed is
+the quickest way to see why.
 
 Not possible without Logitech's driver: DTS Headphone:X 2.0 surround and
 Blue VO!CE run inside G HUB's own audio driver (the *Surround* row points to

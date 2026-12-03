@@ -23,6 +23,12 @@ const GKEYS: u16 = 0x8010;
 /// too, by muting the microphone in Windows, which is what G HUB does.
 pub const HEADSET_ACTIONS: [&str; 9] = ["Mic mute", "Battery level", "Play / pause", "Next track", "Previous track", "Volume up", "Volume down", "Mute sound", "Nothing"];
 
+/// A headset button the headset itself acts on even while Stipple has the
+/// buttons (the G733's mute button mutes the mic and beeps on its own), so
+/// Stipple leaves it alone and doesn't offer other actions for it. Set as
+/// that key's action in the device file.
+pub const OWN_KEY: &str = "Headset";
+
 pub const BUTTON_ACTIONS: [&str; 15] = [
     "Default", "Middle click", "Back", "Forward", "DPI cycle", "DPI up", "DPI down", "DPI shift (hold)",
     "Play / pause", "Next track", "Previous track", "Volume up", "Volume down", "Mute", "Disabled",
@@ -112,6 +118,7 @@ pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, r
             Ok(Cmd::Input) => d.input(),
             Ok(Cmd::Poll) => d.poll(),
             Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                crate::trace!("{} stopped", d.st.name);
                 d.shutdown();
                 return;
             }
@@ -247,6 +254,7 @@ impl Dev {
         }
         self.read_led();
         self.inited = true;
+        self.next_poll = Instant::now() + self.poll_every();
         self.reflect();
         self.apply_all();
         self.publish();
@@ -402,12 +410,16 @@ impl Dev {
                 hs.sidetone = Some(s.clamp(0, 100) as u8);
             }
             for (i, k) in hs.keys.iter_mut().enumerate() {
-                k.1 = w
-                    .get(&format!("key.{}", i + 1))
-                    .and_then(|v| v.str())
-                    .filter(|a| HEADSET_ACTIONS.contains(a))
-                    .map(String::from)
-                    .unwrap_or_else(|| default_key(desc.as_deref(), i).into());
+                let def = default_key(desc.as_deref(), i);
+                k.1 = if def == OWN_KEY {
+                    def.into()
+                } else {
+                    w.get(&format!("key.{}", i + 1))
+                        .and_then(|v| v.str())
+                        .filter(|a| HEADSET_ACTIONS.contains(a))
+                        .map(String::from)
+                        .unwrap_or_else(|| def.into())
+                };
             }
             if hs.voice.is_some() {
                 hs.voice = Some(w.get("voice").and_then(|v| v.bool()).unwrap_or(true));
@@ -492,7 +504,11 @@ impl Dev {
         if self.st.headset.as_ref().is_none_or(|h| h.keys.is_empty()) {
             return;
         }
-        if self.h.call(GKEYS, 2, &[1]).is_ok() {
+        let r = self.h.call(GKEYS, 2, &[1]);
+        if r.is_err() || !self.gkeys_on {
+            crate::trace!("{} take G-keys: {}", self.st.name, if r.is_ok() { "ok" } else { "failed" });
+        }
+        if r.is_ok() {
             self.gkeys_on = true;
             self.gkey_mask = 0;
         }
@@ -502,6 +518,7 @@ impl Dev {
     fn gkey(&mut self, i: usize) {
         let Some(hs) = &self.st.headset else { return };
         let Some((_, action)) = hs.keys.get(i) else { return };
+        crate::trace!("{} key {} -> {action:?}", self.st.name, i + 1);
         let speak = hs.voice == Some(true);
         let hint = crate::audio::hint(&self.st.name);
         use crate::winsys::media;
@@ -527,6 +544,7 @@ impl Dev {
         if self.read_battery() {
             self.publish();
         }
+        crate::trace!("{} battery {:?}", self.st.name, self.st.battery);
         let Some(b) = self.st.battery else { return };
         crate::audio::prompt(crate::audio::Prompt::Battery(b.pct), crate::audio::hint(&self.st.name));
     }
@@ -646,18 +664,28 @@ impl Dev {
         }
     }
 
+    /// Battery check interval: a headset whose buttons Stipple runs is checked
+    /// more often, so a takeover lost to a power cycle comes back quickly.
+    fn poll_every(&self) -> Duration {
+        let keys = self.st.headset.as_ref().is_some_and(|h| !h.keys.is_empty());
+        Duration::from_secs(if keys { 30 } else { 120 })
+    }
+
     fn poll(&mut self) {
         if !self.inited || !self.st.online {
             self.init();
             return;
         }
-        self.next_poll = Instant::now() + Duration::from_secs(120);
+        self.next_poll = Instant::now() + self.poll_every();
         let before = self.st.battery;
         if self.read_battery() {
             if self.st.battery != before {
                 self.publish();
             }
             self.battery_warning();
+            // Switched off and on between two checks, a headset forgets that
+            // Stipple has its buttons without saying so; ask again each time.
+            self.apply_gkeys();
         } else {
             self.offline("Asleep or switched off");
         }
@@ -685,6 +713,7 @@ impl Dev {
             if r[2] == 0 || r[2] == 0xFF || r[2] == 0x8F || r[3] & 0x0F != 0 {
                 continue; // responses to other software, errors, register traffic
             }
+            crate::trace!("{} event {:02X?} (online {}, G-keys at {gk})", self.st.name, &r[..8], self.st.online);
             if !self.st.online {
                 self.inited = false;
                 self.next_poll = Instant::now() + Duration::from_millis(300);
@@ -801,6 +830,9 @@ impl Dev {
 /// device file says, else G HUB's defaults (G1 mute, G2 battery).
 pub fn default_key(desc: Option<&Descriptor>, i: usize) -> &'static str {
     let named = desc.and_then(|d| d.key_actions.get(i)).map(|s| s.as_str()).unwrap_or("");
+    if named == OWN_KEY {
+        return OWN_KEY;
+    }
     HEADSET_ACTIONS.iter().find(|a| **a == named).copied().unwrap_or(match i {
         0 => "Mic mute",
         1 => "Battery level",

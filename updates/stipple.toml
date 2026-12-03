@@ -55,7 +55,7 @@ sha256 = "f9c5bb3969b9fae6b3304229aec53dd2deef505d555692860bf8b51840c2e683"
 [[driver]]
 id = "logitech-g733"
 name = "G733"
-version = 2
+version = 3
 match = ["046D:0AB5"]
 url = "https://raw.githubusercontent.com/Yassan01/stipple/main/devices/logitech-g733.toml"
-sha256 = "b8c68a780d5f8f79ffb26d69ae166ddd32ded42f5be4b7ce65e3ea76709e79f6"
+sha256 = "bf6b26230561375b426527eb9de137906c1e9117b7efd073229b6f5f9398c31c"

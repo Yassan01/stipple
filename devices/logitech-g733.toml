@@ -1,11 +1,14 @@
 id = "logitech-g733"
-version = 2
+version = 3
 match = ["046D:0AB5"]
 name = "G733"
 kind = "headset"
 link = "Wireless"
 firmware = "https://support.logi.com/hc/en-us/articles/360059641133"
 zones = ["Logo", "Strip"]
-# G-keys, as G HUB numbers them: G1 is the mic mute button, G2 the power button
+# G-keys, as G HUB numbers them: G1 is the mic mute button, G2 the power
+# button (checked: they report bits 0x01 and 0x02). The headset mutes the mic
+# and beeps on G1 by itself even while Stipple has the buttons, so G1 stays
+# with the headset ("Headset").
 keys = ["Mute button", "Power button"]
-key_actions = ["Mic mute", "Battery level"]
+key_actions = ["Headset", "Battery level"]

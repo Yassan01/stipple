@@ -2149,13 +2149,22 @@ impl App {
         let actions: Vec<String> = strs(&drv_hidpp::HEADSET_ACTIONS);
         let mut rows = Vec::new();
         for (i, (name, action)) in h.keys.iter().enumerate() {
+            if action == drv_hidpp::OWN_KEY {
+                rows.push(Row::text(name, "The headset mutes the mic and beeps by itself, so Stipple leaves this button alone.", "Headset"));
+                continue;
+            }
             let sel = drv_hidpp::HEADSET_ACTIONS.iter().position(|a| a == action).map(|x| x as i32).unwrap_or(0);
             rows.push(Row::select(&format!("key.{}", i + 1), name, "", actions.clone(), sel).enabled(d.online));
         }
         if let Some(v) = h.voice {
-            rows.push(Row::toggle("voice", "Mute tones and battery warning", "Two tones when the mic goes off (high, low) or back on (low, high), like G HUB, and a spoken warning under 5 % battery. The battery level button always speaks.", v).enabled(d.online));
+            let row = if h.keys.iter().any(|k| k.1 == "Mic mute") {
+                Row::toggle("voice", "Mute tones and battery warning", "Two tones when a Mic mute button turns the mic off (high, low) or back on (low, high), like G HUB, and a spoken warning under 5 % battery. The battery level button always speaks.", v)
+            } else {
+                Row::toggle("voice", "Battery warning", "Says \"Battery low, please charge\" every 15 minutes under 5 %, like G HUB. The battery level button always speaks.", v)
+            };
+            rows.push(row.enabled(d.online));
         }
-        rows.push(Row::note("", "The headset hands these buttons over together, so Stipple runs all of them while it runs. Quit it and they go back to what the headset does on its own."));
+        rows.push(Row::note("", "The headset hands its buttons over together, so Stipple runs them while it runs. Quit it and they go back to what the headset does on its own."));
         p.sections.push((String::new(), rows));
     }
 

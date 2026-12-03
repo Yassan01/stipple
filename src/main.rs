@@ -12,6 +12,7 @@ mod hid;
 mod hidpp;
 mod keycodes;
 mod probe;
+mod tracelog;
 mod tray;
 mod ui;
 mod updates;
@@ -92,6 +93,9 @@ fn main() {
     }
     if quit {
         return;
+    }
+    if let Some(p) = args.iter().position(|a| a == "--log").and_then(|i| args.get(i + 1)) {
+        tracelog::open(p);
     }
     let view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1)).cloned();
     ui::run(args.iter().any(|a| a == "--tray"), view);
