@@ -457,6 +457,9 @@ struct App {
     slow_timer: Timer,
     /// re-reads Windows volume once a second while a sound page is open
     audio_timer: Timer,
+    /// keeps the key test reading while its page is on screen
+    test_timer: Timer,
+    test_page: RefCell<Option<String>>,
     /// Windows sound endpoints by (device, direction), resolved on first use
     audio: RefCell<HashMap<(String, Flow), audio::Endpoint>>,
     /// what the open sound page shows: (volume, muted)
@@ -605,6 +608,7 @@ fn tabs_for(d: &DevState) -> Vec<&'static str> {
     if let Some(k) = &d.keyboard {
         if k.analog.is_some() {
             t.push("Actuation");
+            t.push("Key test");
         }
         if !k.layout.is_empty() && !k.keymap.is_empty() {
             t.push("Keymap");
@@ -612,6 +616,9 @@ fn tabs_for(d: &DevState) -> Vec<&'static str> {
         if k.rgb.is_some() {
             t.push("Lighting");
         }
+    }
+    if d.pad.is_some() {
+        t.push("Test");
     }
     if d.light.is_some() {
         t.push("Lighting");
@@ -675,6 +682,10 @@ fn dev_value(d: &DevState, k: &str) -> Option<Value> {
 /// Keyboard settings live on the keyboard; only the analog slot is part of a
 /// Stipple profile.
 fn in_profile(d: &DevState, k: &str) -> bool {
+    // one-off actions (rumble test, key test reset), never stored
+    if k.starts_with("pad.") || k.starts_with("test.") {
+        return false;
+    }
     if d.protocol.starts_with("QMK") {
         k == "slot"
     } else {
@@ -755,6 +766,8 @@ pub fn run(hidden: bool, view: Option<String>) {
         send_timer: Timer::default(),
         slow_timer: Timer::default(),
         audio_timer: Timer::default(),
+        test_timer: Timer::default(),
+        test_page: RefCell::new(None),
         audio: RefCell::new(HashMap::new()),
         audio_seen: Cell::new(None),
         audio_page: Cell::new(None),
@@ -841,6 +854,7 @@ impl App {
                 drop(ui);
                 a.st.borrow_mut().editing = -1;
                 a.audio_timer.stop();
+                a.test_timer.stop();
                 a.audio.borrow_mut().clear();
             })
         });
@@ -1613,6 +1627,8 @@ impl App {
     fn row_button(self: &Rc<Self>, id: &str) {
         match id {
             "upd.check" => self.check_updates(true),
+            "test.reset" => self.dev_set("test.reset", Value::Bool(true)),
+            "pad.rumble" => self.dev_set("pad.rumble", Value::Bool(true)),
             "upd.app" => {
                 let url = self.st.borrow().found.as_ref().and_then(|f| f.app.as_ref()).map(|a| a.url.clone());
                 if let Some(u) = url.filter(|u| u.starts_with("https://")) {
@@ -1934,8 +1950,27 @@ impl App {
         self.tray_state(&devs);
         let Some(ui) = self.ui() else { return };
         self.audio_page.set(None);
+        let was_testing = self.test_page.borrow_mut().take();
         let page = self.build(&devs);
         self.render(&ui, &devs, page);
+        // the key test reads keys only while its page is open
+        let testing = self.test_page.borrow().clone();
+        if let Some(k) = &testing {
+            if was_testing.as_ref() != Some(k) {
+                self.reg.send(k, Cmd::Test);
+            }
+            if !self.test_timer.running() {
+                self.test_timer.start(TimerMode::Repeated, Duration::from_millis(800), || {
+                    with_app(|a| {
+                        if let Some(k) = a.test_page.borrow().clone() {
+                            a.reg.send(&k, Cmd::Test);
+                        }
+                    })
+                });
+            }
+        } else if self.test_timer.running() {
+            self.test_timer.stop();
+        }
         // follow volume changes made elsewhere (headset wheel, Windows flyout)
         // only while a sound page is on screen
         let on = self.audio_page.get().is_some();
@@ -2263,6 +2298,8 @@ impl App {
             "Sound" => self.tab_sound(d, p),
             "Microphone" => self.tab_microphone(d, p),
             "Actuation" => self.tab_actuation(st, d, p, &pal),
+            "Key test" => self.tab_key_test(d, p, &pal),
+            "Test" => self.tab_pad_test(d, p, &pal),
             "Keymap" => self.tab_keymap(st, d, p, &pal),
             "Lighting" => self.tab_lighting(st, d, p),
             _ => self.tab_device(st, d, p),
@@ -2633,6 +2670,158 @@ impl App {
                 vec![Row::seg("slot", "Slot", "The keyboard keeps these itself. A Stipple profile remembers which one to use.", (1..=kb.slots).map(|n| n.to_string()).collect(), kb.slot as i32).mono()],
             ));
         }
+    }
+
+    /// Live key travel, read from the keyboard while this page is open.
+    fn tab_key_test(&self, d: &DevState, p: &mut Page, pal: &Pal) {
+        let Some(kb) = &d.keyboard else { return };
+        let Some(prof) = &kb.analog else { return };
+        if d.online {
+            *self.test_page.borrow_mut() = Some(d.key.clone());
+        }
+        let base = kb.default_layer;
+        let mm = |t: u8| t as f32 / 60.0;
+        let get = |v: &Vec<u8>, i: usize| v.get(i).copied().unwrap_or(0);
+        let last = kb.last.filter(|&i| i < kb.layout.len());
+        let name = |i: usize| {
+            let k = &kb.layout[i];
+            klabel(kb, base, kb.kc(base, k.row, k.col))
+        };
+        let (value, note, marks) = match last {
+            Some(i) => {
+                let k = &kb.layout[i];
+                let act = prof.key(k.row as usize, k.col as usize).act;
+                let down = kb.down.get(i).copied().unwrap_or(false);
+                (
+                    mm(get(&kb.travel, i)),
+                    format!("{}  ·  deepest {:.2} mm  ·  fires at {:.1} mm{}", name(i), mm(get(&kb.peak, i)), act as f32 / 10.0, if down { "  ·  pressed" } else { "" }),
+                    vec![act as f32 / 10.0],
+                )
+            }
+            None => (0.0, if d.online { "Press any key".into() } else { "Offline".into() }, vec![]),
+        };
+        p.hero = Some(Hero {
+            label: "Key travel".into(),
+            value,
+            min: 0.0,
+            max: 4.0,
+            step: 0.01,
+            decimals: 2,
+            unit: "mm".into(),
+            note,
+            interactive: false,
+            dots: 40,
+            marks,
+            scale: strs(&["0 mm", "2.0 mm", "4.0 mm"]),
+            ..Default::default()
+        });
+        let keys = kb
+            .layout
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let t = get(&kb.travel, i);
+                let down = kb.down.get(i).copied().unwrap_or(false);
+                // deeper keys fill with the accent color
+                let f = (mm(t) / 4.0).clamp(0.0, 1.0);
+                let bg = if t == 0 { pal.key } else { mix(pal.key, pal.accent, 0.25 + 0.75 * f) };
+                let fg = if f > 0.5 { pal.accent_fg } else { pal.text };
+                let peak = get(&kb.peak, i);
+                KeyData {
+                    x: k.x,
+                    y: k.y,
+                    w: k.w,
+                    h: k.h,
+                    top: ss(klabel(kb, base, kb.kc(base, k.row, k.col))),
+                    sub: ss(if t > 0 { format!("{:.1}", mm(t)) } else if peak > 0 { format!("{:.1}", mm(peak)) } else { String::new() }),
+                    bg,
+                    fg: if t == 0 && peak > 0 { pal.muted } else { fg },
+                    sel: down,
+                }
+            })
+            .collect();
+        p.kb = Some(kb_p(kb, keys, false, "Each key shows how far it is pressed, in mm. Outlined keys count as pressed. Grey numbers are the deepest press so far."));
+        p.sections.push((
+            String::new(),
+            vec![
+                Row::button("test.reset", "Deepest presses", "Clear the grey numbers and start over.", "Reset", false).enabled(d.online),
+                Row::note("", "Stipple reads the keys only while this page is open. The keyboard reports travel in 1/60 mm steps (4.0 mm full travel)."),
+            ],
+        ));
+    }
+
+    /// A controller's live input test: buttons light up while held, triggers
+    /// and sticks show how far they are pushed.
+    fn tab_pad_test(&self, d: &DevState, p: &mut Page, pal: &Pal) {
+        let Some(pad) = &d.pad else { return };
+        if d.online {
+            *self.test_page.borrow_mut() = Some(d.key.clone());
+        }
+        // where each place sits on the drawing, in key units
+        let at = |place: &str| -> (f32, f32, f32, f32) {
+            match place {
+                "lt" => (0.5, 0.0, 2.5, 0.9),
+                "lb" => (0.5, 1.0, 2.5, 0.9),
+                "rt" => (12.0, 0.0, 2.5, 0.9),
+                "rb" => (12.0, 1.0, 2.5, 0.9),
+                "pad" => (5.25, 1.0, 4.5, 1.6),
+                "back" => (4.0, 2.2, 1.2, 1.0),
+                "start" => (9.8, 2.2, 1.2, 1.0),
+                "home" => (6.9, 2.8, 1.2, 1.0),
+                "mute" => (6.9, 3.9, 1.2, 0.8),
+                "up" => (2.0, 2.4, 1.0, 1.0),
+                "left" => (1.0, 3.4, 1.0, 1.0),
+                "right" => (3.0, 3.4, 1.0, 1.0),
+                "down" => (2.0, 4.4, 1.0, 1.0),
+                "north" => (12.0, 2.4, 1.0, 1.0),
+                "west" => (11.0, 3.4, 1.0, 1.0),
+                "east" => (13.0, 3.4, 1.0, 1.0),
+                "south" => (12.0, 4.4, 1.0, 1.0),
+                "ls" => (4.4, 4.6, 1.6, 1.6),
+                "rs" => (9.0, 4.6, 1.6, 1.6),
+                _ => (0.0, 6.5, 1.0, 1.0),
+            }
+        };
+        let fill = |f: f32| if f <= 0.02 { pal.key } else { mix(pal.key, pal.accent, 0.25 + 0.75 * f.clamp(0.0, 1.0)) };
+        let ink = |f: f32| if f > 0.5 { pal.accent_fg } else { pal.text };
+        let signed = |v: f32| format!("{}{:.2}", if v < 0.0 { "−" } else { "+" }, v.abs());
+        let keys = pad
+            .buttons
+            .iter()
+            .map(|&(place, label, held)| {
+                let (x, y, w, h) = at(place);
+                // triggers and sticks show their travel; buttons are on or off
+                let (f, sub) = match place {
+                    "lt" | "rt" => {
+                        let t = pad.triggers[(place == "rt") as usize];
+                        (t, format!("{:.0} %", t * 100.0))
+                    }
+                    "ls" | "rs" => {
+                        let (sx, sy) = pad.sticks[(place == "rs") as usize];
+                        let m = (sx * sx + sy * sy).sqrt();
+                        (if held { 1.0 } else { m }, format!("{} {}", signed(sx), signed(sy)))
+                    }
+                    _ => (if held { 1.0 } else { 0.0 }, String::new()),
+                };
+                KeyData { x, y, w, h, top: ss(label), sub: ss(sub), bg: fill(f), fg: ink(f), sel: held }
+            })
+            .collect::<Vec<_>>();
+        let w = keys.iter().map(|k| k.x + k.w).fold(1.0f32, f32::max);
+        let h = keys.iter().map(|k| k.y + k.h).fold(1.0f32, f32::max);
+        let note = if !d.online {
+            "Offline".to_string()
+        } else if pad.live {
+            "Press buttons and move the sticks. Sticks show left/right and up/down from −1 to +1.".to_string()
+        } else {
+            "Starting…".to_string()
+        };
+        p.kb = Some(KbP { w, h, legend: false, note, keys });
+        let mut rows = Vec::new();
+        if pad.rumble {
+            rows.push(Row::button("pad.rumble", "Rumble", "Both motors, for a moment.", "Test", false).enabled(d.online));
+        }
+        rows.push(Row::note("", "Stipple reads the controller only while this page is open, and its battery once a minute."));
+        p.sections.push((String::new(), rows));
     }
 
     fn tab_keymap(&self, st: &mut UiState, d: &DevState, p: &mut Page, pal: &Pal) {

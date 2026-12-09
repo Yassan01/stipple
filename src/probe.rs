@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 pub fn run() -> String {
     let mut o = String::new();
+    let _ = writeln!(o, "XInput controllers: {}", crate::drv_pad::xinput_report());
     let mut api = match { #[allow(deprecated)] HidApi::new_without_enumerate() } {
         Ok(a) => a,
         Err(e) => return format!("hidapi: {e}\n"),

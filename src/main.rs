@@ -7,6 +7,7 @@ mod descriptor;
 mod dfu;
 mod devices;
 mod drv_hidpp;
+mod drv_pad;
 mod drv_via;
 mod ghub;
 mod hid;

@@ -1,6 +1,6 @@
 # Stipple
 
-One small Windows app for your mice, headsets and keyboards. It replaces
+One small Windows app for your mice, headsets, keyboards and controllers. It replaces
 Logitech G HUB and Keychron Launcher for the devices it knows, and it gets out
 of the way when you close the window.
 
@@ -18,7 +18,9 @@ of the way when you close the window.
 |---|---|---|
 | Logitech G703 LIGHTSPEED (and other HID++ 2.0 mice) | HID++ over the receiver or USB | DPI stages, polling rate, button actions (DPI cycle / shift, media, back/forward…), lighting per zone (effect, color, brightness), when the lighting dims and goes dark, battery |
 | Logitech G733 / G533 headsets | HID++ + Windows audio | volume and mic level (with mute), sidetone, 10-band EQ, lighting per zone, battery; the mute and power buttons (mic mute with the headset's own beeps, battery level read out in the headset, or media keys) and G HUB's low-battery warning |
-| Keychron K10 HE (ISO and ANSI) and other VIA keyboards | VIA + Keychron analog extensions | actuation point (all keys or per key), rapid trigger, snap tap (SOCD), onboard profile slot, keymap on every layer, RGB, the wireless timers (backlight off, key scanning, deep sleep) |
+| Keychron K10 HE (ISO and ANSI) and other VIA keyboards | VIA + Keychron analog extensions | actuation point (all keys or per key), rapid trigger, snap tap (SOCD), onboard profile slot, keymap on every layer, RGB, the wireless timers (backlight off, key scanning, deep sleep); a *Key test* tab shows how far each key is pressed, in mm |
+| Xbox controllers (and any XInput pad) | XInput | live test of every button, stick and trigger, rumble test, battery on wireless pads |
+| Sony DualSense, DualSense Edge, DualShock 4 | HID, USB or Bluetooth | the same test page, light bar color, rumble test, battery |
 | Anything else | — | listed under **Other devices**, with firmware updates when the catalog knows the device or its maker |
 
 Pages are built from what a device reports about itself, so another HID++
@@ -179,6 +181,18 @@ To read the power button, Stipple takes the headset's buttons over (HID++
 0x8010, all or nothing). A headset switched off and on forgets that without
 saying so, so Stipple asks again every 30 seconds while the headset is on.
 
+The G733's USB dongle answers even while the headset itself is off, but
+every feature call then fails. Stipple sets the headset up only after a
+battery read succeeds; until then it shows *Asleep or switched off* and tries
+again every 20 seconds, looking every feature up afresh each time (the dongle
+can report a feature as missing while the headset is still connecting), so
+lighting and the buttons appear once the headset is switched on.
+
+The battery level comes from the headset's voltage (HID++ 0x1F20, in mV).
+G HUB's own measured discharge curve for the G733 (in its local data,
+`battery_0ab5.xml`) puts 3.70 V at about 16 %, within a couple of points of
+Stipple's curve, so both read the same low battery.
+
 The spoken prompts are short WAV clips in
 [assets/voice/](assets/voice/), recorded once with the open-source neural
 voice [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0)
@@ -257,12 +271,18 @@ Checked on real hardware (G703 over LIGHTSPEED, G733, K10 HE ISO):
   switches.
 
 Written to the protocol but **not yet confirmed by eye or ear** on the devices:
-whether the LEDs visibly follow, the G733 EQ write and sidetone writes, and
+whether the G703's LEDs visibly follow (the G733's do: static white on both zones, checked by eye), the G733 EQ write and sidetone writes, and
 whether the G703's lighting really dims and goes dark on those timers while
 Stipple sets it. For that, Stipple now takes the LED clusters but leaves the
 power modes to the mouse; G HUB takes both and dims the lighting itself. If
 one of them does nothing, `--listen` (or `--log`) plus the setting you
 changed is the quickest way to see why.
+
+Not yet confirmed on hardware: the *Key test* with real presses (the
+readout runs, idle keys read 0.00 mm with a 0.25 mm noise floor; a resting
+Hall sensor drifts by up to about 0.2 mm), and the Sony controller code,
+which follows the Linux `hid-playstation` driver but has not met a real pad.
+An Xbox Series controller over USB was found through XInput.
 
 Not possible without Logitech's driver: DTS Headphone:X 2.0 surround and
 Blue VO!CE run inside G HUB's own audio driver (the *Surround* row points to

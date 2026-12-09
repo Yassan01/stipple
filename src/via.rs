@@ -33,6 +33,7 @@ pub mod am {
     pub const SET_TRAVEL: u8 = 0x14;
     pub const SET_ADVANCE_MODE: u8 = 0x15;
     pub const SET_SOCD: u8 = 0x16;
+    pub const REALTIME_TRAVEL: u8 = 0x30;
     pub const RESET_PROFILE: u8 = 0x1E;
     pub const SAVE_PROFILE: u8 = 0x1F;
 }
@@ -176,6 +177,14 @@ impl Via {
     /// Commands that answer with a status byte: true when it's 0 (ok).
     pub fn am_ok(&self, sub: u8, args: &[u8]) -> bool {
         matches!(self.am(sub, args), Some(r) if r[2] == 0)
+    }
+
+    /// One key's live travel (0x30): (travel in 1/60 mm, pressed). The
+    /// reply is [status, row, col, travel in 0.1 mm, travel, value (2),
+    /// zero (2), full (2), 0x11 when pressed else 0x10].
+    pub fn am_travel(&self, row: u8, col: u8) -> Option<(u8, bool)> {
+        let r = self.am(am::REALTIME_TRAVEL, &[row, col])?;
+        (r[2] == 0 && r[3] == row && r[4] == col).then(|| (r[6], r[13] == 0x11))
     }
 
     /// (current profile, profile count, profile size, OKMC slots, SOCD slots)

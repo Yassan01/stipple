@@ -30,6 +30,12 @@ struct Kb {
     rgb_at: Option<Instant>,
     /// wireless timers as the keyboard has them, in seconds (see timers())
     lpm: Option<Vec<u16>>,
+    /// the key test page is open until then (see Cmd::Test)
+    test_until: Option<Instant>,
+    /// next key in the test's round, and when the test last published
+    scan: usize,
+    test_pub: Option<Instant>,
+    test_dirty: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -39,11 +45,13 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
     st.link = desc.as_ref().and_then(|d| d.link.clone()).unwrap_or_else(|| "USB".into());
     st.desc = desc;
     let want = ctx.settings(&key);
-    let mut k = Kb { v: Via::new(link), st, want, ctx, okmc: 0, socd: 0, size: 0, save_am: None, save_rgb: None, rgb_dirty: vec![], rgb_at: None, lpm: None };
+    let mut k = Kb { v: Via::new(link), st, want, ctx, okmc: 0, socd: 0, size: 0, save_am: None, save_rgb: None, rgb_dirty: vec![], rgb_at: None, lpm: None, test_until: None, scan: 0, test_pub: None, test_dirty: false };
     k.init();
     loop {
         let now = Instant::now();
         let next = [k.save_am, k.save_rgb, k.rgb_at].into_iter().flatten().min().unwrap_or(now + Duration::from_secs(3600));
+        // while the key test runs, read keys between messages
+        let next = if k.testing() { now } else { next };
         match rx.recv_timeout(next.saturating_duration_since(now)) {
             Ok(Cmd::Set(key, v)) => k.set(&key, v),
             Ok(Cmd::Apply(s)) => k.apply(s),
@@ -53,6 +61,7 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
                 }
             }
             Ok(Cmd::Input) => {}
+            Ok(Cmd::Test) => k.test_until = Some(Instant::now() + Duration::from_secs(2)),
             Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 k.flush_saves();
                 return;
@@ -67,6 +76,9 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
         if k.save_am.is_some_and(|t| t <= now) || k.save_rgb.is_some_and(|t| t <= now) {
             k.flush_saves();
         }
+        if k.testing() {
+            k.scan_keys();
+        }
         if k.v.link.dead.get() {
             return;
         }
@@ -76,6 +88,61 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
 impl Kb {
     fn publish(&mut self) {
         self.ctx.publish(&mut self.st);
+    }
+
+    fn testing(&self) -> bool {
+        self.st.online && self.test_until.is_some_and(|t| Instant::now() < t) && self.st.keyboard.as_ref().is_some_and(|k| k.analog.is_some())
+    }
+
+    /// One pass of the key test: every key that is down plus the next few in
+    /// turn, so a press anywhere shows up within a few passes and a held key
+    /// is followed closely. Publishes at most 40 times a second.
+    fn scan_keys(&mut self) {
+        let Some(kb) = self.st.keyboard.as_mut() else { return };
+        let layout = kb.layout.clone();
+        let n = layout.len();
+        if n == 0 {
+            return;
+        }
+        if kb.travel.len() != n {
+            kb.travel = vec![0; n];
+            kb.peak = vec![0; n];
+            kb.down = vec![false; n];
+            kb.last = None;
+        }
+        let mut idx: Vec<usize> = (0..n).filter(|&i| kb.travel[i] > 0).collect();
+        for _ in 0..6 {
+            idx.push(self.scan % n);
+            self.scan = (self.scan + 1) % n;
+        }
+        idx.sort_unstable();
+        idx.dedup();
+        for i in idx {
+            let k = &layout[i];
+            let Some((t, down)) = self.v.am_travel(k.row, k.col) else { continue };
+            // A resting Hall sensor drifts by up to ~0.2 mm; below this a key counts as untouched
+            // unless the keyboard itself says it fired.
+            const FLOOR: u8 = 15; // 0.25 mm in 1/60 mm steps
+            let t = if t < FLOOR && !down { 0 } else { t };
+            let Some(kb) = self.st.keyboard.as_mut() else { return };
+            if kb.travel[i] != t || kb.down[i] != down {
+                if t > kb.travel[i] {
+                    kb.last = Some(i);
+                }
+                kb.travel[i] = t;
+                kb.down[i] = down;
+                kb.peak[i] = kb.peak[i].max(t);
+                self.test_dirty = true;
+            }
+        }
+        if self.test_dirty && self.test_pub.is_none_or(|t| t.elapsed() >= Duration::from_millis(25)) {
+            self.test_dirty = false;
+            self.test_pub = Some(Instant::now());
+            self.publish();
+        }
+        if self.v.link.dead.get() {
+            self.test_until = None;
+        }
     }
 
     fn init(&mut self) {
@@ -279,6 +346,13 @@ impl Kb {
     }
 
     fn set(&mut self, key: &str, v: Value) {
+        if key == "test.reset" {
+            if let Some(kb) = self.st.keyboard.as_mut() {
+                kb.peak = kb.travel.clone();
+                kb.last = None;
+            }
+            return self.publish();
+        }
         let mut analog = false;
         match key {
             "km" => {

@@ -229,6 +229,13 @@ impl Hidpp {
         Ok(r[0])
     }
 
+    /// Drop the cached feature indices. A wireless headset's dongle can answer
+    /// lookups itself while the headset is off or still connecting (index 0,
+    /// "absent"); kept, that answer would hide the battery and lighting for good.
+    pub fn forget(&mut self) {
+        self.feats.clear();
+    }
+
     pub fn has(&mut self, id: u16) -> bool {
         matches!(self.feature(id), Ok(i) if i != 0)
     }

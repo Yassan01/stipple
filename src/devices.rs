@@ -17,6 +17,7 @@ pub enum Kind {
     Mouse,
     Headset,
     Keyboard,
+    Controller,
     #[default]
     Other,
 }
@@ -48,6 +49,22 @@ pub struct ZoneLight {
     pub effect: String,
     pub color: [u8; 3],
     pub bright: u8,
+}
+
+/// A game controller: what the live input test shows. Buttons go by the
+/// place they sit on the pad (south, east, lb, up, home ...), so every make
+/// draws the same way; the label is what that make prints on it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pad {
+    /// (place, label, held)
+    pub buttons: Vec<(&'static str, &'static str, bool)>,
+    /// left and right stick, -1..1 each way, up and right positive
+    pub sticks: [(f32, f32); 2],
+    /// left and right trigger, 0..1
+    pub triggers: [f32; 2],
+    pub rumble: bool,
+    /// the input test is reading (its page is open)
+    pub live: bool,
 }
 
 /// A timer the device runs by itself, such as when its lighting goes dark or
@@ -147,6 +164,13 @@ pub struct Keyboard {
     pub analog: Option<AnalogProfile>,
     pub rgb: Option<Rgb>,
     pub effects: Vec<String>,
+    /// live key test, per layout key: travel in 1/60 mm (the firmware's
+    /// unit; 240 = 4 mm), the deepest seen, and whether it counts as pressed
+    pub travel: Vec<u8>,
+    pub peak: Vec<u8>,
+    pub down: Vec<bool>,
+    /// the layout key that moved last
+    pub last: Option<usize>,
 }
 
 impl Keyboard {
@@ -177,6 +201,7 @@ pub struct DevState {
     pub mouse: Option<Mouse>,
     pub headset: Option<Headset>,
     pub keyboard: Option<Keyboard>,
+    pub pad: Option<Pad>,
     /// timers the device keeps by itself (lighting off, sleep)
     pub timers: Vec<Timer>,
     pub desc: Option<Arc<Descriptor>>,
@@ -189,6 +214,9 @@ pub enum Cmd {
     Apply(Settings),
     Input,
     Poll,
+    /// The key test page is open: read live key travel for the next two
+    /// seconds (the page asks again while it stays open).
+    Test,
     Stop,
 }
 
@@ -407,9 +435,41 @@ fn rescan(ctx: &Arc<Ctx>, api: &mut HidApi, running: &mut HashMap<String, Runnin
                 }
             }
         }
+        // Sony controllers: their gamepad collection
+        if d.vid == crate::drv_pad::SONY && (d.has_usage(1, 5) || d.has_usage(1, 4)) {
+            if let Some((model, name)) = crate::drv_pad::sony_model(d.pid) {
+                handled = true;
+                let key = d.key();
+                seen.push(key.clone());
+                let path = d.find(1, 5).or_else(|| d.find(1, 4)).unwrap().path.clone();
+                let ident = format!("{path:?}");
+                if !running.get(&key).is_some_and(|r| r.ident == ident) {
+                    if let Some(r) = running.remove(&key) {
+                        let _ = r.tx.send(Cmd::Stop);
+                    }
+                    if let Some(r) = spawn_sony(ctx, api, d, &path, model, name, key.clone(), ident) {
+                        running.insert(key, r);
+                    }
+                }
+            }
+        }
+        // Xbox controllers on Bluetooth also show as HID; XInput has them
+        if d.vid == crate::drv_pad::MICROSOFT && (d.has_usage(1, 5) || d.has_usage(1, 4)) {
+            handled = true;
+        }
         if !handled {
             if let Some(p) = plain_device(d) {
                 plain.push(p);
+            }
+        }
+    }
+    // XInput controllers (Xbox and compatibles), by player slot
+    for slot in crate::drv_pad::xinput_slots() {
+        let key = format!("XINPUT:{slot}");
+        seen.push(key.clone());
+        if !running.contains_key(&key) {
+            if let Some(r) = spawn_xinput(ctx, slot, key.clone()) {
+                running.insert(key, r);
             }
         }
     }
@@ -512,6 +572,39 @@ fn spawn_hidpp(ctx: &Arc<Ctx>, api: &HidApi, d: &PhysDev, key: String, idx: u8, 
         })
         .ok()?;
     Some(Running { tx, done, ident })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_sony(ctx: &Arc<Ctx>, api: &HidApi, d: &PhysDev, path: &std::ffi::CString, model: crate::drv_pad::Sony, name: &'static str, key: String, ident: String) -> Option<Running> {
+    let dev = api.open_path(path).ok()?;
+    // Bluetooth HID devices carry the HID service UUID in their path
+    let bt = path.to_string_lossy().to_lowercase().contains("00001124-0000-1000-8000-00805f9b34fb");
+    let (tx, rx) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    let ctx = ctx.clone();
+    let (vid, pid) = (d.vid, d.pid);
+    std::thread::Builder::new()
+        .name(format!("pad-{key}"))
+        .spawn(move || {
+            crate::drv_pad::run_sony(dev, bt, model, name, key, vid, pid, rx, ctx);
+            let _ = done_tx.send(());
+        })
+        .ok()?;
+    Some(Running { tx, done, ident })
+}
+
+fn spawn_xinput(ctx: &Arc<Ctx>, slot: u32, key: String) -> Option<Running> {
+    let (tx, rx) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name(format!("xinput-{slot}"))
+        .spawn(move || {
+            crate::drv_pad::run_xinput(slot, key, rx, ctx);
+            let _ = done_tx.send(());
+        })
+        .ok()?;
+    Some(Running { tx, done, ident: format!("xinput/{slot}") })
 }
 
 fn spawn_via(ctx: &Arc<Ctx>, api: &HidApi, d: &PhysDev, key: String, ident: String) -> Option<Running> {

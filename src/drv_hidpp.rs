@@ -112,6 +112,7 @@ pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, r
                 d.publish();
             }
             Ok(Cmd::Input) => d.input(),
+            Ok(Cmd::Test) => {}
             Ok(Cmd::Poll) => d.poll(),
             Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 crate::trace!("{} stopped", d.st.name);
@@ -172,6 +173,9 @@ impl Dev {
             Err(Error::Receiver(_)) | Err(Error::Timeout) => return self.offline("Asleep or switched off"),
             Err(_) => return self.offline("Not responding"),
         };
+        let was_waiting = self.st.status == "Asleep or switched off";
+        // look every feature up again: answers given while it was asleep don't count
+        self.h.forget();
         self.st.online = true;
         self.st.status.clear();
         // a device that slept or reconnected has forgotten who controls its LEDs
@@ -201,6 +205,7 @@ impl Dev {
             Kind::Mouse => "Mouse",
             Kind::Headset => "Headset",
             Kind::Keyboard => "Keyboard",
+            Kind::Controller => "Controller",
             Kind::Other => "Device",
         };
         let place = self.st.meta.first().cloned().unwrap_or_default();
@@ -208,7 +213,16 @@ impl Dev {
         if !self.st.firmware.is_empty() {
             self.st.meta.push(self.st.firmware.clone());
         }
-        self.read_battery();
+        // A wireless headset's dongle answers on its own while the headset is
+        // off or still connecting, but every feature call fails. Setting up
+        // then would leave out lighting and buttons for good; wait for the
+        // battery to answer and set up again at the next check.
+        if !self.read_battery() {
+            if !was_waiting {
+                crate::trace!("{} not answering yet, setting up later", self.st.name);
+            }
+            return self.offline("Asleep or switched off");
+        }
 
         if has_dpi {
             let mut m = Mouse::default();
@@ -255,7 +269,13 @@ impl Dev {
             self.st.headset = Some(hs);
         }
         self.read_led();
+        if self.led.is_none() && self.has_led() {
+            crate::trace!("{} lighting: no answer, trying again at the next check", self.st.name);
+        }
         self.read_timers();
+        if was_waiting {
+            crate::trace!("{} answering again, set up (lighting {})", self.st.name, if self.led.is_some() { "ok" } else { "none" });
+        }
         self.inited = true;
         self.next_poll = Instant::now() + self.poll_every();
         self.reflect();
@@ -331,19 +351,36 @@ impl Dev {
         Some(eq)
     }
 
+    fn has_led(&mut self) -> bool {
+        self.h.has(feat::COLOR_LED_EFFECTS) || self.h.has(feat::RGB_EFFECTS)
+    }
+
     fn read_led(&mut self) {
+        // A wireless headset sometimes misses a request right after it
+        // connects; ask up to three times so the lighting tab doesn't vanish.
+        fn ask(h: &mut Hidpp, f: u16, func: u8, p: &[u8]) -> Result<[u8; 16], Error> {
+            let mut r = h.call(f, func, p);
+            for _ in 0..2 {
+                if !matches!(r, Err(Error::Timeout)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                r = h.call(f, func, p);
+            }
+            r
+        }
         let names = self.st.desc.as_ref().map(|d| d.zones.clone()).unwrap_or_default();
         let mut zones = Vec::new();
         let mut zone_names = Vec::new();
         let f;
         if self.h.has(feat::COLOR_LED_EFFECTS) {
             f = feat::COLOR_LED_EFFECTS;
-            let Ok(info) = self.h.call(f, 0, &[]) else { return };
+            let Ok(info) = ask(&mut self.h, f, 0, &[]) else { return };
             for z in 0..info[0].min(8) {
-                let Ok(zi) = self.h.call(f, 1, &[z]) else { continue };
+                let Ok(zi) = ask(&mut self.h, f, 1, &[z]) else { continue };
                 let mut eff = Vec::new();
                 for e in 0..zi[3].min(16) {
-                    if let Ok(ei) = self.h.call(f, 2, &[z, e]) {
+                    if let Ok(ei) = ask(&mut self.h, f, 2, &[z, e]) {
                         eff.push((e, u16::from_be_bytes([ei[2], ei[3]])));
                     }
                 }
@@ -352,12 +389,12 @@ impl Dev {
             }
         } else if self.h.has(feat::RGB_EFFECTS) {
             f = feat::RGB_EFFECTS;
-            let Ok(info) = self.h.call(f, 0, &[0xFF, 0xFF, 0]) else { return };
+            let Ok(info) = ask(&mut self.h, f, 0, &[0xFF, 0xFF, 0]) else { return };
             for z in 0..info[2].min(8) {
-                let Ok(zi) = self.h.call(f, 0, &[z, 0xFF, 0]) else { continue };
+                let Ok(zi) = ask(&mut self.h, f, 0, &[z, 0xFF, 0]) else { continue };
                 let mut eff = Vec::new();
                 for e in 0..zi[4].min(16) {
-                    if let Ok(ei) = self.h.call(f, 0, &[z, e, 0]) {
+                    if let Ok(ei) = ask(&mut self.h, f, 0, &[z, e, 0]) {
                         eff.push((e, u16::from_be_bytes([ei[2], ei[3]])));
                     }
                 }
@@ -777,6 +814,7 @@ impl Dev {
             // the idle events; left to the device, it runs its own timers.
             // 0x8070: LED control = software.
             let ok = if f == feat::RGB_EFFECTS { self.h.call(f, 5, &[1, 1, 0]) } else { self.h.call(f, 8, &[1]) };
+            crate::trace!("{} take lighting: {}", self.st.name, match &ok { Ok(_) => "ok".to_string(), Err(e) => format!("{e:?}") });
             self.led_taken = ok.is_ok();
         }
         for (zi, ei, params) in writes {
@@ -789,7 +827,8 @@ impl Dev {
                 p.push(1);
                 1
             };
-            let _ = self.h.call(f, func, &p);
+            let r = self.h.call(f, func, &p);
+            crate::trace!("{} lighting zone {zi} effect {ei} {:02X?}: {}", self.st.name, &p[2..5], match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:?}") });
         }
     }
 
@@ -815,7 +854,20 @@ impl Dev {
             // Switched off and on between two checks, a headset forgets that
             // Stipple has its buttons without saying so; ask again each time.
             self.apply_gkeys();
+            // lighting that couldn't be read when the device connected
+            if self.led.is_none() && self.has_led() {
+                self.read_led();
+                crate::trace!("{} lighting read again: {}", self.st.name, if self.led.is_some() { "ok" } else { "no answer" });
+                if self.led.is_some() {
+                    self.reflect();
+                    if self.want.keys().any(|k| k.starts_with("light.")) {
+                        self.apply_light();
+                    }
+                    self.publish();
+                }
+            }
         } else {
+            crate::trace!("{} battery check failed, now asleep or switched off", self.st.name);
             self.offline("Asleep or switched off");
         }
     }
