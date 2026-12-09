@@ -218,6 +218,30 @@ pub fn open(target: &str) {
 /// Opens a web updater. Those talk to the device through WebHID, which
 /// Chrome, Edge and other Chromium browsers have and Firefox doesn't, so with
 /// a Firefox-family default browser it opens in Edge instead.
+/// Opens Explorer with `path` selected (the shell's own call; `explorer
+/// /select,` refused Stipple's folder), or just its folder.
+pub fn show_in_folder(path: &std::path::Path) {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let w = wide(&path.display().to_string());
+    let shown = unsafe {
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as _);
+        let pidl = ILCreateFromPathW(w.as_ptr());
+        if pidl.is_null() {
+            false
+        } else {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        }
+    };
+    if !shown {
+        if let Some(dir) = path.parent() {
+            open(&dir.display().to_string());
+        }
+    }
+}
+
 pub fn open_webhid(url: &str) {
     let k = wide("Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice");
     let mut buf = [0u16; 128];
@@ -290,6 +314,9 @@ fn send(inputs: &[INPUT]) {
 }
 
 pub fn media(vk: u16) {
+    if cfg!(test) {
+        return; // replay tests never press keys
+    }
     let mk = |up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_EXTENDEDKEY | if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } },
@@ -299,6 +326,9 @@ pub fn media(vk: u16) {
 
 /// 2 = middle, 3 = back (X1), 4 = forward (X2)
 pub fn mouse_button(b: u8, down: bool) {
+    if cfg!(test) {
+        return;
+    }
     let (flags, data) = match (b, down) {
         (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
         (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),

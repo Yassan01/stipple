@@ -239,6 +239,9 @@ static SPEAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// the default device). Returns at once; playback runs on its own
 /// short-lived thread.
 pub fn prompt(p: Prompt, hint: String) {
+    if cfg!(test) {
+        return; // replay tests never make a sound
+    }
     std::thread::spawn(move || {
         let log = speak_prompt(p, &hint);
         crate::trace!("prompt {p:?} on {hint:?}: {}", log.trim_end().replace('\n', "; "));
@@ -310,6 +313,9 @@ fn tones(muted: bool) -> Vec<u8> {
 /// USB headset Windows passes it on to the headset itself), then says which
 /// way it went.
 pub fn toggle_mic(hint: String, speak: bool) {
+    if cfg!(test) {
+        return;
+    }
     std::thread::spawn(move || {
         let m = toggle_mic_now(&hint);
         crate::trace!("mic on {hint:?}: muted {m:?}");

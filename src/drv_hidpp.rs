@@ -53,10 +53,13 @@ struct Dev {
     gkey_mask: u16,
     last_say: Option<Instant>,
     last_warn: Option<Instant>,
+    /// over a receiver or a wireless dongle (it has a battery)
+    wireless: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, receiver: String, desc: Option<Arc<Descriptor>>, rx: Receiver<Cmd>, ctx: Arc<Ctx>) {
+    let wireless = conn != "USB";
     let mut st = DevState { key: key.clone(), vid, pid, protocol: "HID++".into(), ..Default::default() };
     st.name = desc.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| "Logitech device".into());
     st.link = desc.as_ref().and_then(|d| d.link.clone()).unwrap_or(conn.clone());
@@ -93,6 +96,7 @@ pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, r
         gkey_mask: 0,
         last_say: None,
         last_warn: None,
+        wireless,
     };
     d.init();
     loop {
@@ -298,7 +302,10 @@ impl Dev {
                 }
                 true
             }
-            Err(Error::Proto(9)) | Err(Error::Proto(6)) => true,
+            // No battery feature: fine for a wired device. Anything wireless has
+            // one, so there it means the dongle is answering for a headset that
+            // is off or still connecting.
+            Err(Error::Proto(9)) | Err(Error::Proto(6)) => !self.wireless,
             Err(_) => false,
         }
     }
@@ -874,10 +881,14 @@ impl Dev {
 
     fn input(&mut self) {
         let reps = self.h.link.take_unsolicited();
-        let bat = [feat::BATTERY_VOLTAGE, feat::ADC_MEASUREMENT, feat::BATTERY_STATUS, feat::UNIFIED_BATTERY].map(|f| self.h.feature(f).unwrap_or(0));
-        let spy = if self.h.has(SPY) { self.h.feature(SPY).unwrap_or(0) } else { 0 };
-        let ws = if self.h.has(WIRELESS_STATUS) { self.h.feature(WIRELESS_STATUS).unwrap_or(0) } else { 0 };
-        let gk = if self.gkeys_on { self.h.feature(GKEYS).unwrap_or(0) } else { 0 };
+        // Only indices already known: asking here would send requests whose
+        // answers wake this handler again. With the device off, a receiver
+        // answers each one at once ("not connected"), and that ran in circles
+        // at hundreds of requests a second.
+        let bat = [feat::BATTERY_VOLTAGE, feat::ADC_MEASUREMENT, feat::BATTERY_STATUS, feat::UNIFIED_BATTERY].map(|f| self.h.cached(f));
+        let spy = self.h.cached(SPY);
+        let ws = self.h.cached(WIRELESS_STATUS);
+        let gk = if self.gkeys_on { self.h.cached(GKEYS) } else { 0 };
         for r in reps {
             if r.len() < 7 || r[1] != self.h.idx {
                 continue;

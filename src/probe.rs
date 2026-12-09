@@ -9,6 +9,53 @@ use hidapi::HidApi;
 use std::fmt::Write as _;
 
 pub fn run() -> String {
+    probe(false)
+}
+
+/// HID++ software id of the probe, so it can run next to the drivers.
+const PROBE_SW: u8 = 0x0C;
+
+/// The probe as a file to share: what every device reports about itself,
+/// without serial numbers. Only reads are sent to the devices.
+pub fn report() -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "Stipple {} device report, {} UTC", env!("CARGO_PKG_VERSION"), date_text(crate::winsys::now_secs()));
+    let _ = writeln!(o, "Serial numbers are left out. This file stays on your PC until you send it to someone.\n");
+    o.push_str(&probe(true));
+    o
+}
+
+/// Where a report goes by default: Stipple's folder, reports, dated.
+pub fn report_path() -> std::path::PathBuf {
+    let d = date_text(crate::winsys::now_secs()).replace(['-', ':', ' '], "");
+    crate::config::dir().join("reports").join(format!("device-report-{d}.txt"))
+}
+
+pub fn save_report(path: &std::path::Path) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(path, report()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// "2026-12-10 14:05" (UTC) from Unix seconds.
+fn date_text(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let (h, m) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
+    // civil date from days since 1970 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
+}
+
+fn probe(private: bool) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "XInput controllers: {}", crate::drv_pad::xinput_report());
     let mut api = match { #[allow(deprecated)] HidApi::new_without_enumerate() } {
@@ -18,7 +65,8 @@ pub fn run() -> String {
     let devs = hid::enumerate(&mut api);
     let _ = writeln!(o, "Stipple {} device probe\n", env!("CARGO_PKG_VERSION"));
     for d in &devs {
-        let _ = writeln!(o, "{:04X}:{:04X}  {} / {}  serial={:?} rel={:04X}", d.vid, d.pid, d.manufacturer, d.product, d.serial, d.release);
+        let serial = if private && !d.serial.is_empty() { "(left out)".to_string() } else { format!("{:?}", d.serial) };
+        let _ = writeln!(o, "{:04X}:{:04X}  {} / {}  serial={serial} rel={:04X}", d.vid, d.pid, d.manufacturer, d.product, d.release);
         for i in &d.ifaces {
             let _ = writeln!(o, "    MI_{:02} page {:04X} usage {:04X}", i.interface, i.usage_page, i.usage);
             // what a headset's media / telephony keys mean
@@ -79,6 +127,7 @@ fn probe_logitech(api: &HidApi, d: &PhysDev, o: &mut String) {
             return;
         };
         let mut h = Hidpp::new(link, idx);
+        h.sw = PROBE_SW;
         let mut pr = h.ping();
         if idx == 1 && pr.is_err() {
             for _ in 0..3 {
@@ -481,4 +530,14 @@ pub fn via_call(args: &[String]) -> String {
     let c0 = bytes[0];
     let r = link.wait(std::time::Duration::from_millis(800), |r| !r.is_empty() && (r[0] == c0 || r[0] == 0xFF));
     format!("{:02X?}\n-> {:02X?}\n", bytes, r.map(|r| r[..r.len().min(16)].to_vec()))
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn dates() {
+        assert_eq!(super::date_text(0), "1970-01-01 00:00");
+        assert_eq!(super::date_text(1_796_860_800), "2026-12-10 00:00");
+        assert_eq!(super::date_text(951_782_400 + 3_661), "2000-02-29 01:01");
+    }
 }

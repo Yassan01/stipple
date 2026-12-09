@@ -48,6 +48,8 @@ Command line:
 | `--quit` | ask the running copy to quit cleanly |
 | `--view <device id or page>` | open on a page, e.g. `--view 3434:0EA1#1` (keymap tab) |
 | `--probe` | print a read-only report of every device it finds (with the report layout of headset media and phone-key channels) |
+| `--report [file]` | the same, without serial numbers, saved as a file to attach to an issue (default: `%APPDATA%\Stipple\reports`); also *Other devices › Device report* in the app |
+| `--record <folder>` | with the app itself: save every device's traffic, one file per device, for the replay tests (see *Build*) |
 | `--listen <seconds>` | log raw Logitech reports, read-only (for protocol work) |
 | `--call <vid:pid> <index> <feature> <fn> [bytes…]` | send one HID++ request and print the reply, all hex (for protocol work; can write) |
 | `--viacall <vid:pid> <bytes…>` | send one raw VIA report and print the whole reply, all hex (for protocol work; can write) |
@@ -211,6 +213,34 @@ cargo build --release
 ```
 
 The result is `target\release\stipple.exe`.
+
+### Testing without the hardware
+
+`cargo test` runs the real device drivers against recordings in
+[tests/recordings/](tests/recordings/): every report Stipple sent to a device
+and what came back. A replayed device answers each request the way the
+recorded one did; a request it never saw gets no answer, like a device that
+stays quiet. The tests then check what the device page would show (battery,
+DPI range, lighting zones, the keymap). Nothing in a test makes a sound,
+presses a key or touches a real device.
+
+To record a device, quit Stipple and run it with `--record`, use the device for
+a few seconds (a sleeping mouse only answers its ping), then quit:
+
+```powershell
+stipple.exe --record recordings
+stipple.exe --quit
+```
+
+Logitech unit IDs are blanked in recordings. Recorded so far: G733, K10 HE ISO,
+and a G703 that is switched off (its receiver answers "not connected").
+
+The recordings found two bugs. With the G703 switched off, its receiver answers
+every request at once, each answer woke the driver, and the driver asked
+again: about 500 requests a second for as long as the mouse was off. And a
+headset whose dongle reports no battery at all (off, or still connecting) was
+taken for a wired device without one, so it was set up half way. Both have
+tests now.
 
 ## Status
 

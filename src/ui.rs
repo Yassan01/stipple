@@ -384,6 +384,9 @@ struct UiState {
     ghub: bool,
     ghub_dismissed: bool,
     ghub_import: String,
+    /// the device report: being written, and what came of the last one
+    reporting: bool,
+    report: String,
     /// a device arrived during an update check: check again afterwards
     recheck: bool,
     warned: HashSet<String>,
@@ -1637,6 +1640,7 @@ impl App {
             }
             "open.spatial" => winsys::open("ms-settings:sound"),
             "ghub.import" => self.import_ghub(),
+            "report.save" => self.save_report(),
             "open.config" => {
                 let _ = std::fs::create_dir_all(crate::config::dir());
                 winsys::open(&crate::config::dir().display().to_string());
@@ -1746,6 +1750,43 @@ impl App {
         } else {
             self.balloon("Stipple", msg, Some("settings"));
         }
+    }
+
+    /// Writes the device report on its own thread (the probe takes a few
+    /// seconds) and shows the file in Explorer.
+    fn save_report(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.reporting {
+                return;
+            }
+            st.reporting = true;
+            st.report = "Asking every device about itself…".into();
+        }
+        self.refresh();
+        std::thread::Builder::new()
+            .name("report".into())
+            .spawn(|| {
+                let path = crate::probe::report_path();
+                let r = crate::probe::save_report(&path).map(|_| path);
+                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.report_done(r)));
+            })
+            .ok();
+    }
+
+    fn report_done(&self, r: Result<std::path::PathBuf, String>) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.reporting = false;
+            st.report = match &r {
+                Ok(p) => format!("Saved as {}. Attach it to an issue on GitHub (github.com/Yassan01/stipple) to ask for a device.", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                Err(e) => format!("Couldn't save it: {e}"),
+            };
+        }
+        if let Ok(p) = &r {
+            winsys::show_in_folder(p);
+        }
+        self.refresh();
     }
 
     fn updates_done(&self, r: Result<updates::Found, String>, manual: bool) {
@@ -3109,6 +3150,15 @@ impl App {
         if !fw.is_empty() {
             p.sections.push(("Firmware".into(), fw));
         }
+        let sub = if st.report.is_empty() {
+            "Saves what every connected device says about itself to a text file, serial numbers left out. Nothing is sent: attach the file to an issue on GitHub to ask for a device.".to_string()
+        } else {
+            st.report.clone()
+        };
+        p.sections.push((
+            "Help add a device".into(),
+            vec![Row::button("report.save", "Device report", &sub, if st.reporting { "Saving…" } else { "Save" }, false).enabled(!st.reporting)],
+        ));
     }
 
     fn page_profiles(&self, st: &mut UiState, devs: &[DevState], p: &mut Page) {

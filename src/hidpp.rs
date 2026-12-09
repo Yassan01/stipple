@@ -161,11 +161,14 @@ pub struct Hidpp {
     pub link: Link,
     pub idx: u8,
     feats: Vec<(u16, u8, u8)>, // id, index, version; index 0 = absent
+    /// software id in requests; answers carry it back, so two users of one
+    /// device (the drivers and a device report) never take each other's
+    pub sw: u8,
 }
 
 impl Hidpp {
     pub fn new(link: Link, idx: u8) -> Self {
-        Hidpp { link, idx, feats: Vec::new() }
+        Hidpp { link, idx, feats: Vec::new(), sw: SW_ID }
     }
 
     pub fn request(&self, fidx: u8, func: u8, params: &[u8]) -> Res<[u8; 16]> {
@@ -177,7 +180,7 @@ impl Hidpp {
         msg[0] = LONG;
         msg[1] = self.idx;
         msg[2] = fidx;
-        msg[3] = (func << 4) | SW_ID;
+        msg[3] = (func << 4) | (self.sw & 0x0F);
         let n = params.len().min(16);
         msg[4..4 + n].copy_from_slice(&params[..n]);
         if !self.link.write(&msg) {
@@ -236,6 +239,11 @@ impl Hidpp {
         self.feats.clear();
     }
 
+    /// Index of a feature if it has been looked up, else 0. Sends nothing.
+    pub fn cached(&self, id: u16) -> u8 {
+        self.feats.iter().find(|f| f.0 == id).map(|f| f.1).unwrap_or(0)
+    }
+
     pub fn has(&mut self, id: u16) -> bool {
         matches!(self.feature(id), Ok(i) if i != 0)
     }
@@ -285,6 +293,7 @@ impl Hidpp {
     /// Firmware entities as text, e.g. "MPM 12.01.B0012". Type 0 = main app.
     pub fn firmware(&mut self) -> Res<Vec<(u8, String)>> {
         let n = self.call(feat::FW_VERSION, 0, &[])?[0];
+        self.link.redact_last(5..9); // the unit ID stays out of recordings
         let mut v = Vec::new();
         for e in 0..n.min(8) {
             let r = self.call(feat::FW_VERSION, 1, &[e])?;
@@ -298,6 +307,7 @@ impl Hidpp {
     /// of the DfuControl feature, which fwupd also reads on every probe).
     pub fn fw_info(&mut self) -> Res<FwInfo> {
         let r = self.call(feat::FW_VERSION, 0, &[])?;
+        self.link.redact_last(5..9);
         let n = r[0];
         let models = (0..3).map(|i| u16::from_be_bytes([r[7 + 2 * i], r[8 + 2 * i]])).filter(|&m| m != 0).collect();
         let mut info = FwInfo { models, ..Default::default() };

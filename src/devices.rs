@@ -549,7 +549,7 @@ fn logitech_slots(api: &HidApi, d: &PhysDev) -> Vec<(String, u8, u16)> {
 
 fn hidpp_link(api: &HidApi, d: &PhysDev, waker: Waker) -> Option<Link> {
     let (w, reads) = crate::probe::hidpp_paths(d)?;
-    Link::open(api, &w, &reads, Some(waker))
+    Link::open(api, &w, &reads, Some(waker)).map(|l| l.recording(&format!("{:04X}-{:04X} {}", d.vid, d.pid, d.product)))
 }
 
 fn spawn_hidpp(ctx: &Arc<Ctx>, api: &HidApi, d: &PhysDev, key: String, idx: u8, wpid: u16, ident: String) -> Option<Running> {
@@ -610,7 +610,7 @@ fn spawn_xinput(ctx: &Arc<Ctx>, slot: u32, key: String) -> Option<Running> {
 fn spawn_via(ctx: &Arc<Ctx>, api: &HidApi, d: &PhysDev, key: String, ident: String) -> Option<Running> {
     let (tx, rx) = mpsc::channel();
     let i = d.find(crate::via::VIA_PAGE, crate::via::VIA_USAGE)?;
-    let link = Link::open(api, &i.path, &[i.path.clone()], None)?;
+    let link = Link::open(api, &i.path, &[i.path.clone()], None)?.recording(&format!("{:04X}-{:04X} {}", d.vid, d.pid, d.product));
     let (done_tx, done) = mpsc::channel();
     let desc = descriptor::find(d.vid, d.pid);
     let ctx = ctx.clone();

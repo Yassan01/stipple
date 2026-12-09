@@ -14,6 +14,7 @@ mod hid;
 mod hidpp;
 mod keycodes;
 mod probe;
+mod replay;
 mod tracelog;
 mod tray;
 mod ui;
@@ -38,6 +39,16 @@ fn main() {
         winsys::attach_console();
         let depot = args.iter().position(|a| a == "--dfu").and_then(|i| args.get(i + 1)).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from);
         print!("{}", probe::dfu(depot.as_deref()));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--report") {
+        // `stipple --report [file]`: the probe, without serial numbers, saved to share
+        winsys::attach_console();
+        let path = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(probe::report_path);
+        match probe::save_report(&path) {
+            Ok(()) => println!("saved {}", path.display()),
+            Err(e) => println!("{e}"),
+        }
         return;
     }
     if args.iter().any(|a| a == "--probe") {
@@ -120,6 +131,10 @@ fn main() {
     }
     if let Some(p) = args.iter().position(|a| a == "--log").and_then(|i| args.get(i + 1)) {
         tracelog::open(p);
+    }
+    if let Some(p) = args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)) {
+        // save every device's traffic, for replay tests (see replay.rs)
+        let _ = replay::record_to(std::path::Path::new(p));
     }
     let view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1)).cloned();
     ui::run(args.iter().any(|a| a == "--tray"), view);

@@ -88,11 +88,18 @@ pub fn enumerate(api: &mut HidApi) -> Vec<PhysDev> {
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Link {
-    w: HidDevice,
+    w: Writer,
     rx: Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
     stash: std::cell::RefCell<Vec<Vec<u8>>>,
     pub dead: std::cell::Cell<bool>,
+    rec: Option<crate::replay::Recorder>,
+}
+
+enum Writer {
+    Hid(HidDevice),
+    /// answers from a recording instead of a device (tests)
+    Replay(std::cell::RefCell<crate::replay::Replay>, Sender<Vec<u8>>),
 }
 
 impl Link {
@@ -112,25 +119,68 @@ impl Link {
         if !any {
             return None;
         }
-        Some(Link { w, rx, stop, stash: Default::default(), dead: Default::default() })
+        Some(Link { w: Writer::Hid(w), rx, stop, stash: Default::default(), dead: Default::default(), rec: None })
+    }
+
+    /// A link that answers from a recording (see `replay`).
+    pub fn replay(r: crate::replay::Replay) -> Link {
+        let (tx, rx) = mpsc::channel();
+        Link { w: Writer::Replay(std::cell::RefCell::new(r), tx), rx, stop: Default::default(), stash: Default::default(), dead: Default::default(), rec: None }
+    }
+
+    /// With `--record`, save this link's traffic as `name` in the recording folder.
+    pub fn recording(mut self, name: &str) -> Link {
+        self.rec = crate::replay::Recorder::start(name);
+        self
+    }
+
+
+    /// Blank bytes `range` of the last report received in the recording
+    /// (identifiers that shouldn't end up in a shared file).
+    pub fn redact_last(&self, range: std::ops::Range<usize>) {
+        if let Some(r) = &self.rec {
+            r.redact_last(range);
+        }
     }
 
     pub fn write(&self, data: &[u8]) -> bool {
-        let ok = self.w.write(data).is_ok();
+        if let Some(r) = &self.rec {
+            r.sent(data);
+        }
+        let ok = match &self.w {
+            Writer::Hid(w) => w.write(data).is_ok(),
+            Writer::Replay(r, tx) => {
+                for a in r.borrow_mut().answer(data) {
+                    let _ = tx.send(a);
+                }
+                true
+            }
+        };
         if !ok {
             self.dead.set(true);
         }
         ok
     }
 
+    fn replaying(&self) -> bool {
+        matches!(self.w, Writer::Replay(..))
+    }
+
+    fn got(&self, r: &[u8]) {
+        if let Some(rec) = &self.rec {
+            rec.received(r);
+        }
+    }
     /// Waits for a report accepted by `want`. Reports it rejects are kept for
     /// `take_unsolicited`.
     pub fn wait<F: Fn(&[u8]) -> bool>(&self, timeout: Duration, want: F) -> Option<Vec<u8>> {
         let end = Instant::now() + timeout;
         loop {
-            let left = end.saturating_duration_since(Instant::now());
+            // a recording has answered everything it will at the write
+            let left = if self.replaying() { Duration::ZERO } else { end.saturating_duration_since(Instant::now()) };
             match self.rx.recv_timeout(left) {
                 Ok(r) => {
+                    self.got(&r);
                     if want(&r) {
                         return Some(r);
                     }
@@ -153,7 +203,10 @@ impl Link {
         let mut v = std::mem::take(&mut *self.stash.borrow_mut());
         loop {
             match self.rx.try_recv() {
-                Ok(r) => v.push(r),
+                Ok(r) => {
+                    self.got(&r);
+                    v.push(r)
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.dead.set(true);
