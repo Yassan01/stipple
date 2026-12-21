@@ -559,6 +559,10 @@ pub fn run_xinput(slot: u32, key: String, rx: Receiver<Cmd>, ctx: Arc<Ctx>) {
         if let Some(t) = rumble_until {
             next = next.min(t);
         }
+        if dirty {
+            // held back by PUBLISH_EVERY: due as soon as that is over
+            next = next.min(published.map_or(now, |t| t + PUBLISH_EVERY));
+        }
         let wait = if testing { Duration::from_millis(8) } else { next.saturating_duration_since(now) };
         match rx.recv_timeout(wait) {
             Ok(Cmd::Set(k, _)) if k == "pad.rumble" => {

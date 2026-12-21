@@ -36,6 +36,17 @@ struct Kb {
     scan: usize,
     test_pub: Option<Instant>,
     test_dirty: bool,
+    /// a Keychron Link receiver standing in for the keyboard
+    receiver: bool,
+    /// the keyboard behind it (VID, PID)
+    paired: Option<(u16, u16)>,
+    /// look again then (keyboard behind a receiver, or not answering)
+    retry: Option<Instant>,
+}
+
+/// Keychron Link, the 2.4 GHz receiver of Keychron's wireless keyboards.
+pub fn is_keychron_link(vid: u16, pid: u16) -> bool {
+    vid == 0x3434 && pid == 0xD030
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -45,11 +56,11 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
     st.link = desc.as_ref().and_then(|d| d.link.clone()).unwrap_or_else(|| "USB".into());
     st.desc = desc;
     let want = ctx.settings(&key);
-    let mut k = Kb { v: Via::new(link), st, want, ctx, okmc: 0, socd: 0, size: 0, save_am: None, save_rgb: None, rgb_dirty: vec![], rgb_at: None, lpm: None, test_until: None, scan: 0, test_pub: None, test_dirty: false };
+    let mut k = Kb { v: Via::new(link), st, want, ctx, okmc: 0, socd: 0, size: 0, save_am: None, save_rgb: None, rgb_dirty: vec![], rgb_at: None, lpm: None, test_until: None, scan: 0, test_pub: None, test_dirty: false, receiver: is_keychron_link(vid, pid), paired: None, retry: None };
     k.init();
     loop {
         let now = Instant::now();
-        let next = [k.save_am, k.save_rgb, k.rgb_at].into_iter().flatten().min().unwrap_or(now + Duration::from_secs(3600));
+        let next = [k.save_am, k.save_rgb, k.rgb_at, k.retry].into_iter().flatten().min().unwrap_or(now + Duration::from_secs(3600));
         // while the key test runs, read keys between messages
         let next = if k.testing() { now } else { next };
         match rx.recv_timeout(next.saturating_duration_since(now)) {
@@ -58,6 +69,8 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
             Ok(Cmd::Poll) => {
                 if !k.st.online {
                     k.init()
+                } else if k.receiver {
+                    k.check_receiver()
                 }
             }
             Ok(Cmd::Input) => {}
@@ -69,6 +82,14 @@ pub fn run(link: Link, key: String, vid: u16, pid: u16, product: String, desc: O
             Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
+        if k.retry.is_some_and(|t| t <= now) {
+            k.retry = None;
+            if k.receiver && k.st.online {
+                k.check_receiver();
+            } else {
+                k.init();
+            }
+        }
         if k.rgb_at.is_some_and(|t| t <= now) {
             k.rgb_at = None;
             k.write_rgb();
@@ -145,13 +166,84 @@ impl Kb {
         }
     }
 
-    fn init(&mut self) {
-        let Some(proto) = self.v.protocol_version() else {
+    /// Through a Keychron Link: which keyboard it is and whether it's on.
+    /// False when there's no keyboard to set up behind it right now.
+    fn init_receiver(&mut self) -> bool {
+        self.retry = Some(Instant::now() + Duration::from_secs(15));
+        let Some((on, vid, pid)) = self.v.receiver_paired() else {
+            return self.waiting("The Keychron Link receiver isn't answering.");
+        };
+        if vid != 0 && self.paired != Some((vid, pid)) {
+            self.paired = Some((vid, pid));
+            // it is that keyboard, with the settings saved for it on its cable
+            self.st.vid = vid;
+            self.st.pid = pid;
+            let own = std::mem::take(&mut self.want);
+            self.want = self.ctx.settings(&format!("{vid:04X}:{pid:04X}"));
+            self.want.extend(own);
+        }
+        let fw = self.v.receiver_firmware().unwrap_or_default();
+        if let Some(d) = crate::descriptor::find(vid, pid) {
+            self.st.name = d.name.clone().unwrap_or_else(|| "Keychron keyboard".into());
+            self.st.desc = Some(d);
+        } else {
+            self.st.name = "Keychron keyboard".into();
+        }
+        self.st.link = "Keychron Link".into();
+        self.st.meta = vec!["Keyboard".into(), "Keychron Link 2.4 GHz".into(), format!("{vid:04X}:{pid:04X}")];
+        if !fw.is_empty() {
+            self.st.meta.push(format!("receiver {}", fw.split(' ').next().unwrap_or("")));
+        }
+        if !on || vid == 0 {
+            return self.waiting("Asleep or switched off. Press a key to wake it.");
+        }
+        true
+    }
+
+    /// Set up through the receiver: is the same keyboard still there? The
+    /// receiver answers that itself, so asking doesn't wake the keyboard.
+    fn check_receiver(&mut self) {
+        match self.v.receiver_paired() {
+            Some((true, v, p)) if self.paired == Some((v, p)) => self.retry = Some(Instant::now() + Duration::from_secs(15)),
+            _ => self.init(),
+        }
+    }
+
+    fn waiting(&mut self, why: &str) -> bool {
+        self.limit(why, false)
+    }
+
+    /// Not set up: `limited` when the keyboard works but its settings can't be reached.
+    fn limit(&mut self, why: &str, limited: bool) -> bool {
+        if self.st.online || self.st.status != why || self.st.limited != limited {
             self.st.online = false;
-            self.st.status = "Not answering on its VIA interface".into();
+            self.st.limited = limited;
+            self.st.status = why.into();
             self.publish();
+        }
+        false
+    }
+
+    fn init(&mut self) {
+        if self.receiver && !self.init_receiver() {
+            return;
+        }
+        let Some(proto) = self.v.protocol_version() else {
+            if self.receiver {
+                // Keychron's current firmware doesn't pass VIA over 2.4 GHz
+                // (Keychron Launcher needs the cable too); tried again in case
+                // an update does.
+                self.limit("Connected through the Keychron Link. Keychron's firmware only takes settings over the USB-C cable: plug it in to change them, they stay in the keyboard afterwards.", true);
+                return;
+            }
+            // still starting up, or another app had it: look again later
+            self.retry = Some(Instant::now() + Duration::from_secs(15));
+            self.waiting("Not answering on its VIA interface");
             return;
         };
+        // behind a receiver, keep checking that the keyboard is still there
+        self.retry = self.receiver.then(|| Instant::now() + Duration::from_secs(15));
+        self.st.limited = false;
         self.st.online = true;
         self.st.status.clear();
         let layers = self.v.layer_count().unwrap_or(1);
@@ -379,7 +471,7 @@ impl Kb {
                 }
             }
             "act.all" => {
-                if let Some(a) = v.int() {
+                if let Some(a) = v.int().map(|a| a.clamp(1, 39)) {
                     let keys = self.all_keys();
                     analog = self.travel(&keys, |k| via::KeyCfg { act: a as u8, ..k });
                     if let Some(p) = self.st.keyboard.as_ref().and_then(|k| k.analog.as_ref()) {

@@ -49,13 +49,25 @@ pub const RGB_EFFECT: u8 = 2;
 pub const RGB_SPEED: u8 = 3;
 pub const RGB_COLOR: u8 = 4;
 
+/// One VIA exchange at a time. Replies carry nothing that says who asked, and
+/// Windows hands each one to every open handle, so a device report running
+/// next to a driver could take the driver's answer for its own, or the other
+/// way round.
+static EXCHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct Via {
     pub link: Link,
+    guest: bool,
 }
 
 impl Via {
     pub fn new(link: Link) -> Self {
-        Via { link }
+        Via { link, guest: false }
+    }
+
+    /// For a short look at a device that a driver may have open too.
+    pub fn guest(link: Link) -> Self {
+        Via { link, guest: true }
     }
 
     /// Sends one 32-byte report and returns the echoed reply.
@@ -63,6 +75,7 @@ impl Via {
         let mut msg = [0u8; 33];
         let n = data.len().min(32);
         msg[1..1 + n].copy_from_slice(&data[..n]);
+        let _turn = EXCHANGE.lock().unwrap_or_else(|e| e.into_inner());
         self.link.flush();
         if !self.link.write(&msg) {
             return None;
@@ -71,7 +84,13 @@ impl Via {
         let c1 = if c0 == cmd::KC_ANALOG || c0 == cmd::KC_MISC { data.get(1).copied() } else { None };
         let r = self.link.wait(Duration::from_millis(500), |r| {
             !r.is_empty() && (r[0] == c0 || r[0] == 0xFF) && c1.map_or(true, |c| r.len() > 1 && r[1] == c)
-        })?;
+        });
+        if self.guest {
+            // the driver's handle gets this reply too: let it arrive there, to
+            // be thrown away before the driver's next request
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let r = r?;
         if r[0] == 0xFF && c0 != 0xFF {
             return None; // unhandled
         }
@@ -79,6 +98,21 @@ impl Via {
         let m = r.len().min(32);
         out[..m].copy_from_slice(&r[..m]);
         Some(out)
+    }
+
+    /// Keychron Link (2.4 GHz receiver): (keyboard connected, its VID, PID).
+    /// 0xB2, read only; the receiver answers it itself, as for Keychron
+    /// Launcher. Little endian: `B2 01 34 34 A1 0E` is 3434:0EA1, connected.
+    pub fn receiver_paired(&self) -> Option<(bool, u16, u16)> {
+        let r = self.send(&[0xB2])?;
+        Some((r[1] != 0, u16::from_le_bytes([r[2], r[3]]), u16::from_le_bytes([r[4], r[5]])))
+    }
+
+    /// Keychron Link firmware, e.g. "d.3.0 Jun  7 2024 12:32:18" (0xB3, read only).
+    pub fn receiver_firmware(&self) -> Option<String> {
+        let r = self.send(&[0xB3])?;
+        let s: String = r[1..].iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+        Some(s.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
     pub fn protocol_version(&self) -> Option<u16> {
@@ -207,7 +241,7 @@ impl Via {
     /// Sets travel for the whole profile (`keys` = None, mode must be 1 or 2)
     /// or for the keys in `keys` (rows × 21 cols).
     pub fn am_set_travel(&self, profile: u8, mode: u8, act: u8, sens: u8, rls: u8, keys: Option<&[(u8, u8)]>) -> bool {
-        let mut a = vec![profile, mode, act.min(39), sens, rls, keys.is_none() as u8];
+        let mut a = vec![profile, mode, act.clamp(1, 39), sens, rls, keys.is_none() as u8];
         let mut masks = [0u32; 6];
         if let Some(ks) = keys {
             for &(r, c) in ks {

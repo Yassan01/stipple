@@ -265,6 +265,112 @@ mod tests {
         assert!(st.light.is_none() && st.headset.is_none());
     }
 
+    /// The G733's recording with "no such feature" as the answer to every
+    /// lookup `gone` picks (by feature ID).
+    fn without(gone: impl Fn(u16) -> bool) -> String {
+        let mut out = String::new();
+        let mut absent = false;
+        for l in G733.lines() {
+            match unhex(l.get(2..).unwrap_or("")) {
+                Some(d) if l.starts_with("> ") && d.len() == 20 => absent = d[..4] == [0x11, 0xFF, 0x00, 0x0B] && gone(u16::from_be_bytes([d[4], d[5]])),
+                Some(d) if l.starts_with("< ") && absent => {
+                    out += &format!("< {}\n", hex(&[&d[..4], &[0; 16]].concat()));
+                    continue;
+                }
+                _ => {}
+            }
+            out += l;
+            out.push('\n');
+        }
+        out
+    }
+
+    /// A wired Logitech headset (0x0Axx like the wireless ones, no device
+    /// file, no battery feature) is set up, not taken for a wireless one
+    /// that isn't ready.
+    #[test]
+    fn wired_headset_without_battery() {
+        let rec = without(|f| matches!(f, 0x1000 | 0x1001 | 0x1004 | 0x1F20));
+        let (st, _) = hidpp(&rec, 0xFF, 0x046D, 0x0AAA, "Wireless");
+        assert!(st.online, "{}", st.status);
+        assert!(st.battery.is_none());
+        let h = st.headset.as_ref().expect("no headset page");
+        assert!(h.eq.is_some() && h.sidetone.is_some());
+        assert!(st.light.is_some(), "no lighting");
+    }
+
+    /// A wireless headset without a device file whose dongle answers the ping
+    /// for it while it's off: wait for it, whatever its product ID.
+    #[test]
+    fn unknown_dongle_without_headset() {
+        let lines: Vec<&str> = G733.lines().collect();
+        let i = lines.iter().position(|l| l.starts_with("> 11 FF 00 1B 00 00 5A")).expect("no ping in the recording");
+        let (st, _) = hidpp(&format!("{}\n{}\n", lines[i], lines[i + 1]), 0xFF, 0x046D, 0x0AAA, "Wireless");
+        assert!(!st.online);
+        assert_eq!(st.status, "Asleep or switched off");
+    }
+
+    /// The same dongle saying "absent" to every feature instead: set up with
+    /// nothing, but looked up again at the next check, not left like that.
+    #[test]
+    fn device_with_nothing_is_looked_up_again() {
+        let pings = |rec: &str, pid: u16| {
+            let desc = crate::descriptor::find(0x046D, pid);
+            let (_, asked) = run_with(rec, vec![Cmd::Poll], |l, rx, c| crate::drv_hidpp::run(l, 0xFF, "x".into(), 0x046D, pid, "Wireless".into(), String::new(), desc, rx, c));
+            asked.iter().filter(|a| a[2] == 0 && a[3] == 0x1B).count()
+        };
+        assert_eq!(pings(&without(|_| true), 0x0AAA), 2);
+        assert_eq!(pings(G733, 0x0AB5), 1, "a device that is set up isn't set up again");
+    }
+
+    /// A Keychron Link's own answers (0xB2 once per entry of `on`, 0xB3).
+    fn receiver(on: &[u8]) -> String {
+        let line = |dir: char, d: &[u8], n: usize| {
+            let mut v = d.to_vec();
+            v.resize(n, 0);
+            format!("{dir} {}\n", hex(&v))
+        };
+        let mut s = String::new();
+        for &o in on {
+            s += &line('>', &[0, 0xB2], 33);
+            s += &line('<', &[0xB2, o, 0x34, 0x34, 0xA1, 0x0E, 1], 32);
+        }
+        s += &line('>', &[0, 0xB3], 33);
+        s += &line('<', &[&[0xB3], &b"d.3.0 Jun  7 2024"[..]].concat(), 32);
+        s
+    }
+
+    fn link(rec: &str, cmds: Vec<Cmd>) -> DevState {
+        run_with(rec, cmds, |l, rx, c| crate::drv_via::run(l, "3434:D030".into(), 0x3434, 0xD030, "Keychron Link".into(), None, rx, c)).0 .0
+    }
+
+    /// The K10 HE over its receiver, with the firmware of today: shown as the
+    /// keyboard it is, with a word on why there are no settings.
+    #[test]
+    fn keychron_link_without_settings() {
+        let st = link(&receiver(&[1]), vec![]);
+        assert!(!st.online && st.limited);
+        assert_eq!((st.name.as_str(), st.link.as_str()), ("K10 HE", "Keychron Link"));
+        assert_eq!((st.vid, st.pid), (0x3434, 0x0EA1));
+        assert!(st.status.contains("USB-C cable"), "{}", st.status);
+        let st = link(&receiver(&[0]), vec![]);
+        assert!(!st.online && !st.limited);
+        assert!(st.status.starts_with("Asleep"), "{}", st.status);
+    }
+
+    /// With a firmware that passes VIA on: set up in full, and noticed when
+    /// the keyboard goes to sleep afterwards.
+    #[test]
+    fn keychron_link_with_settings() {
+        let st = link(&(receiver(&[1]) + K10), vec![]);
+        assert!(st.online, "{}", st.status);
+        assert!(st.meta.contains(&"3434:0EA1".to_string()), "{:?}", st.meta);
+        assert!(st.keyboard.as_ref().is_some_and(|k| k.analog.is_some()));
+        let st = link(&(receiver(&[1, 1, 0]) + K10), vec![Cmd::Poll]);
+        assert!(st.online, "still there: {}", st.status);
+        let st = link(&(receiver(&[1, 0]) + K10), vec![Cmd::Poll]);
+        assert!(!st.online && st.status.starts_with("Asleep"), "{}", st.status);
+    }
     #[test]
     fn k10_he_keyboard() {
         let desc = crate::descriptor::find(0x3434, 0x0EA1);

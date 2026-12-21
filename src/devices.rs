@@ -10,7 +10,7 @@ use hidapi::HidApi;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Kind {
@@ -194,6 +194,9 @@ pub struct DevState {
     /// bootloader, update mode and product IDs (HID++ devices)
     pub fwinfo: Option<crate::hidpp::FwInfo>,
     pub online: bool,
+    /// connected and working, but Stipple can't reach its settings this way
+    /// (a Keychron keyboard over its 2.4 GHz receiver); `status` says why
+    pub limited: bool,
     pub status: String,
     pub battery: Option<Bat>,
     pub battery_src: String,
@@ -340,10 +343,27 @@ fn manager(ctx: Arc<Ctx>, rx: Receiver<Msg>) {
         Err(_) => return,
     };
     let mut running: HashMap<String, Running> = HashMap::new();
+    // A controller's XInput slot can come up a moment after its HID device:
+    // one more look after every hotplug.
+    let mut look: Option<Instant> = None;
     loop {
-        let msg = match rx.recv() {
-            Ok(m) => m,
-            Err(_) => return,
+        let msg = match look.map(|t| t.saturating_duration_since(Instant::now())) {
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => return,
+            },
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    look = None;
+                    let known = |s: &u32| running.get(&format!("XINPUT:{s}")).is_some_and(|r| r.done.try_recv() == Err(mpsc::TryRecvError::Empty));
+                    if crate::drv_pad::xinput_slots().iter().all(known) {
+                        continue;
+                    }
+                    Msg::Rescan
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            },
         };
         match msg {
             Msg::Quit(ack) => {
@@ -355,29 +375,43 @@ fn manager(ctx: Arc<Ctx>, rx: Receiver<Msg>) {
                 return;
             }
             Msg::Reload => {
-                for (k, r) in running.drain() {
-                    let _ = r.tx.send(Cmd::Stop);
-                    let _ = r.done.recv_timeout(Duration::from_millis(1500));
-                    ctx.reg.remove(&k);
-                }
+                stop_all(&ctx, &mut running);
                 rescan(&ctx, &mut api, &mut running);
             }
             Msg::Rescan => {
                 // hotplug events come in bursts; let Windows finish
                 std::thread::sleep(Duration::from_millis(300));
+                let mut reload = false;
                 while let Ok(m) = rx.try_recv() {
-                    if let Msg::Quit(ack) = m {
-                        for (_, r) in running.drain() {
-                            let _ = r.tx.send(Cmd::Stop);
-                            let _ = r.done.recv_timeout(Duration::from_millis(1500));
+                    match m {
+                        Msg::Quit(ack) => {
+                            for (_, r) in running.drain() {
+                                let _ = r.tx.send(Cmd::Stop);
+                                let _ = r.done.recv_timeout(Duration::from_millis(1500));
+                            }
+                            let _ = ack.send(());
+                            return;
                         }
-                        let _ = ack.send(());
-                        return;
+                        Msg::Reload => reload = true,
+                        Msg::Rescan => {}
                     }
                 }
+                if reload {
+                    stop_all(&ctx, &mut running);
+                }
                 rescan(&ctx, &mut api, &mut running);
+                look = Some(Instant::now() + Duration::from_secs(2));
             }
         }
+    }
+}
+
+/// Stops every device thread, so the next rescan starts them afresh.
+fn stop_all(ctx: &Arc<Ctx>, running: &mut HashMap<String, Running>) {
+    for (k, r) in running.drain() {
+        let _ = r.tx.send(Cmd::Stop);
+        let _ = r.done.recv_timeout(Duration::from_millis(1500));
+        ctx.reg.remove(&k);
     }
 }
 
@@ -421,7 +455,10 @@ fn rescan(ctx: &Arc<Ctx>, api: &mut HidApi, running: &mut HashMap<String, Runnin
         }
         if d.has_usage(crate::via::VIA_PAGE, crate::via::VIA_USAGE) {
             handled = true;
-            if via_on {
+            // a Keychron Link while its own keyboard is on the cable: the cable has it
+            let cabled = crate::drv_via::is_keychron_link(d.vid, d.pid)
+                && keychron_link_paired(api, d).is_some_and(|(v, p)| devs.iter().any(|o| o.vid == v && o.pid == p && o.has_usage(crate::via::VIA_PAGE, crate::via::VIA_USAGE)));
+            if via_on && !cabled {
                 let key = format!("{:04X}:{:04X}", d.vid, d.pid);
                 seen.push(key.clone());
                 let ident = format!("{:?}", d.find(crate::via::VIA_PAGE, crate::via::VIA_USAGE).unwrap().path);
@@ -545,6 +582,14 @@ fn logitech_slots(api: &HidApi, d: &PhysDev) -> Vec<(String, u8, u16)> {
         }
     }
     out
+}
+
+/// The keyboard a Keychron Link is paired with (VID, PID), as it answers
+/// itself (0xB2, read only).
+fn keychron_link_paired(api: &HidApi, d: &PhysDev) -> Option<(u16, u16)> {
+    let i = d.find(crate::via::VIA_PAGE, crate::via::VIA_USAGE)?;
+    let l = Link::open(api, &i.path, &[i.path.clone()], None)?;
+    crate::via::Via::guest(l).receiver_paired().map(|(_, v, p)| (v, p))
 }
 
 fn hidpp_link(api: &HidApi, d: &PhysDev, waker: Waker) -> Option<Link> {

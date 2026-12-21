@@ -242,6 +242,10 @@ headset whose dongle reports no battery at all (off, or still connecting) was
 taken for a wired device without one, so it was set up half way. Both have
 tests now.
 
+A few tests bend a recording into a device nobody here has: the G733 without
+its battery stands in for a wired headset, and the K10 HE behind made-up
+Keychron Link answers for a receiver whose firmware passes settings on.
+
 ## Status
 
 Checked on real hardware (G703 over LIGHTSPEED, G733, K10 HE ISO):
@@ -307,6 +311,15 @@ Stipple sets it. For that, Stipple now takes the LED clusters but leaves the
 power modes to the mouse; G HUB takes both and dims the lighting itself. If
 one of them does nothing, `--listen` (or `--log`) plus the setting you
 changed is the quickest way to see why.
+
+Over its Keychron Link receiver (3434:D030) a Keychron keyboard shows up
+under its own name: the receiver itself answers which keyboard is paired and
+whether it's on (0xB2, read only, as Keychron Launcher asks), and its firmware
+(0xB3). Settings don't get through: with the receiver's d.3.0 firmware and
+Keychron's keyboard firmware, VIA requests over 2.4 GHz get no answer
+(Keychron Launcher needs the cable too). Stipple says so, and tries again
+every 15 seconds in case a firmware update changes that. With that same
+keyboard's cable plugged in as well, the cable has it.
 
 Not yet confirmed on hardware: the *Key test* with real presses (the
 readout runs, idle keys read 0.00 mm with a 0.25 mm noise floor; a resting

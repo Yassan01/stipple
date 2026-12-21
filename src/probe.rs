@@ -28,7 +28,12 @@ pub fn report() -> String {
 /// Where a report goes by default: Stipple's folder, reports, dated.
 pub fn report_path() -> std::path::PathBuf {
     let d = date_text(crate::winsys::now_secs()).replace(['-', ':', ' '], "");
-    crate::config::dir().join("reports").join(format!("device-report-{d}.txt"))
+    free_name(&crate::config::dir().join("reports"), &format!("device-report-{d}"))
+}
+
+/// `name`.txt in `dir`, numbered when there is one already.
+fn free_name(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    (1..).map(|n| dir.join(if n == 1 { format!("{name}.txt") } else { format!("{name}-{n}.txt") })).find(|p| !p.exists()).unwrap()
 }
 
 pub fn save_report(path: &std::path::Path) -> Result<(), String> {
@@ -262,8 +267,19 @@ fn probe_via(api: &HidApi, d: &PhysDev, o: &mut String) {
         let _ = writeln!(o, "   cannot open");
         return;
     };
-    let v = Via::new(link);
-    let _ = writeln!(o, "   via protocol: {:?}", v.protocol_version());
+    let v = Via::guest(link);
+    if crate::drv_via::is_keychron_link(d.vid, d.pid) {
+        let paired = v.receiver_paired().map(|(on, vid, pid)| format!("{vid:04X}:{pid:04X}, {}", if on { "connected" } else { "asleep or off" }));
+        let _ = writeln!(o, "   receiver firmware: {}", v.receiver_firmware().unwrap_or_else(|| "no answer".into()));
+        let _ = writeln!(o, "   paired keyboard: {}", paired.unwrap_or_else(|| "no answer".into()));
+    }
+    let proto = v.protocol_version();
+    let _ = writeln!(o, "   via protocol: {proto:?}");
+    if proto.is_none() {
+        // every VIA firmware answers that one; the rest would only time out
+        let _ = writeln!(o);
+        return;
+    }
     let _ = writeln!(o, "   layers: {:?}", v.layer_count());
     let _ = writeln!(o, "   keychron firmware: {:?}", v.kc_firmware());
     let _ = writeln!(o, "   keychron features: {:?}", v.kc_features());
@@ -539,5 +555,17 @@ mod date_tests {
         assert_eq!(super::date_text(0), "1970-01-01 00:00");
         assert_eq!(super::date_text(1_796_860_800), "2026-12-10 00:00");
         assert_eq!(super::date_text(951_782_400 + 3_661), "2000-02-29 01:01");
+    }
+
+    /// Two reports within a minute don't overwrite each other.
+    #[test]
+    fn report_names_are_free() {
+        let dir = std::env::temp_dir().join(format!("stipple-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::free_name(&dir, "r"), dir.join("r.txt"));
+        std::fs::write(dir.join("r.txt"), "").unwrap();
+        assert_eq!(super::free_name(&dir, "r"), dir.join("r-2.txt"));
+        std::fs::remove_file(dir.join("r.txt")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

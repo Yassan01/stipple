@@ -1764,14 +1764,14 @@ impl App {
             st.report = "Asking every device about itself…".into();
         }
         self.refresh();
-        std::thread::Builder::new()
-            .name("report".into())
-            .spawn(|| {
-                let path = crate::probe::report_path();
-                let r = crate::probe::save_report(&path).map(|_| path);
-                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.report_done(r)));
-            })
-            .ok();
+        let started = std::thread::Builder::new().name("report".into()).spawn(|| {
+            let path = crate::probe::report_path();
+            let r = crate::probe::save_report(&path).map(|_| path);
+            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.report_done(r)));
+        });
+        if let Err(e) = started {
+            self.report_done(Err(e.to_string()));
+        }
     }
 
     fn report_done(&self, r: Result<std::path::PathBuf, String>) {
@@ -2103,7 +2103,7 @@ impl App {
                     tip += &format!("\n{}  {} %{}", d.name, b.pct, if b.charging { " ⚡" } else { "" });
                     lines.push(format!("{}   {} %{}", d.name, b.pct, if b.charging { ", charging" } else { "" }));
                 }
-                (_, false) => lines.push(format!("{}   offline", d.name)),
+                (_, false) if !d.limited => lines.push(format!("{}   offline", d.name)),
                 _ => {}
             }
         }
@@ -2155,7 +2155,7 @@ impl App {
                     link: ss(&d.link),
                     bat: d.battery.map(|b| b.pct as i32).filter(|_| d.online).unwrap_or(-1),
                     charging: d.battery.is_some_and(|b| b.charging),
-                    online: d.online,
+                    online: d.online || d.limited,
                 })
                 .collect(),
         );
@@ -3017,7 +3017,7 @@ impl App {
     fn tab_device(&self, st: &UiState, d: &DevState, p: &mut Page) {
         let mut rows = vec![
             Row::text("Name", "", &d.name),
-            Row::text("Connection", if d.online { "" } else { "Offline right now" }, &d.link),
+            Row::text("Connection", if d.online { "" } else if d.limited { "Connected; settings need the USB-C cable" } else { "Offline right now" }, &d.link),
             Row::text("ID", "", &format!("{:04X}:{:04X}", d.vid, d.pid)),
             Row::text("Protocol", "", &d.protocol),
             Row::text("Firmware", "", if d.firmware.is_empty() { "—" } else { &d.firmware }),

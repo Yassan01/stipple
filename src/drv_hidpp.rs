@@ -59,7 +59,9 @@ struct Dev {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(link: Link, idx: u8, key: String, vid: u16, pid: u16, conn: String, receiver: String, desc: Option<Arc<Descriptor>>, rx: Receiver<Cmd>, ctx: Arc<Ctx>) {
-    let wireless = conn != "USB";
+    // On a receiver, or a device file that says so. Not from the product ID:
+    // Logitech's 0x0Axx range is all audio, wired headsets included.
+    let wireless = idx != 0xFF || desc.as_ref().and_then(|d| d.link.as_deref()).is_some_and(|l| !l.to_ascii_lowercase().starts_with("usb"));
     let mut st = DevState { key: key.clone(), vid, pid, protocol: "HID++".into(), ..Default::default() };
     st.name = desc.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| "Logitech device".into());
     st.link = desc.as_ref().and_then(|d| d.link.clone()).unwrap_or(conn.clone());
@@ -280,8 +282,12 @@ impl Dev {
         if was_waiting {
             crate::trace!("{} answering again, set up (lighting {})", self.st.name, if self.led.is_some() { "ok" } else { "none" });
         }
-        self.inited = true;
-        self.next_poll = Instant::now() + self.poll_every();
+        // Nothing at all found: maybe the dongle of a wireless headset Stipple
+        // has no device file for, saying "absent" to everything while the
+        // headset is off. Shown, but looked up again until something turns up.
+        let bare = self.st.battery.is_none() && self.st.mouse.is_none() && self.st.headset.is_none() && self.led.is_none();
+        self.inited = !bare;
+        self.next_poll = Instant::now() + if bare { Duration::from_secs(20) } else { self.poll_every() };
         self.reflect();
         self.apply_all();
         self.publish();

@@ -335,22 +335,23 @@ impl Hidpp {
     }
 
     pub fn battery(&mut self) -> Res<Battery> {
-        if self.has(feat::UNIFIED_BATTERY) {
+        // a lookup that fails is an error, not "this device has no battery"
+        if self.feature(feat::UNIFIED_BATTERY)? != 0 {
             let r = self.call(feat::UNIFIED_BATTERY, 1, &[])?;
             return Ok(Battery { pct: r[0].min(100), charging: matches!(r[2], 1 | 2), full: r[2] == 3, mv: 0 });
         }
-        if self.has(feat::BATTERY_STATUS) {
+        if self.feature(feat::BATTERY_STATUS)? != 0 {
             let r = self.call(feat::BATTERY_STATUS, 0, &[])?;
             return Ok(Battery { pct: r[0].min(100), charging: matches!(r[2], 1 | 2 | 4), full: r[2] == 3, mv: 0 });
         }
-        if self.has(feat::BATTERY_VOLTAGE) {
+        if self.feature(feat::BATTERY_VOLTAGE)? != 0 {
             let r = self.call(feat::BATTERY_VOLTAGE, 0, &[])?;
             let mv = u16::from_be_bytes([r[0], r[1]]);
             let charging = r[2] & 0x80 != 0 && r[2] & 0x07 == 0;
             let full = r[2] & 0x80 != 0 && r[2] & 0x07 == 1;
             return Ok(Battery { pct: volt_to_pct(mv), charging, full, mv });
         }
-        if self.has(feat::ADC_MEASUREMENT) {
+        if self.feature(feat::ADC_MEASUREMENT)? != 0 {
             let r = self.call(feat::ADC_MEASUREMENT, 0, &[])?;
             let mv = u16::from_be_bytes([r[0], r[1]]);
             let flags = r[2];
