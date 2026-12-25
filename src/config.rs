@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -155,15 +155,39 @@ pub fn devices_dir() -> PathBuf {
 
 impl Config {
     pub fn load() -> Config {
-        let p = dir().join("config.toml");
-        let mut c: Config = std::fs::read_to_string(&p).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        Config::read(&dir().join("config.toml")).unwrap_or_default()
+    }
+
+    /// For the running app, which saves over the file: one it can't read is
+    /// moved aside first. The text tells the user where it is now and why.
+    pub fn open(p: &Path) -> (Config, Option<String>) {
+        let e = match Config::read(p) {
+            Ok(c) => return (c, None),
+            Err(e) => e,
+        };
+        let kept = (1..).map(|n| p.with_file_name(format!("config-unreadable-{n}.toml"))).find(|k| !k.exists()).unwrap();
+        let place = match std::fs::rename(p, &kept) {
+            Ok(()) => format!("Your file is kept as {}.", kept.file_name().unwrap_or_default().display()),
+            Err(e) => format!("Your file could not be moved aside: {e}."),
+        };
+        (Config::default(), Some(format!("Stipple starts with the default settings. {place} {e}")))
+    }
+
+    /// The defaults when there is no file yet.
+    fn read(p: &Path) -> Result<Config, String> {
+        let mut c: Config = match std::fs::read_to_string(p) {
+            // the first line names the place: "TOML parse error at line 3, column 5"
+            Ok(s) => toml::from_str(&s).map_err(|e| e.to_string().lines().next().unwrap_or_default().to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => return Err(e.to_string()),
+        };
         if c.profiles.is_empty() {
             c.profiles.push(Profile { name: "Default".into(), ..Default::default() });
         }
         if !c.profiles.iter().any(|p| p.name == c.app.active_profile) {
             c.app.active_profile = c.profiles[0].name.clone();
         }
-        c
+        Ok(c)
     }
 
     pub fn save(&self) {
@@ -205,5 +229,35 @@ impl Config {
             s.extend(self.active().windows.clone());
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_file_it_cannot_read_is_kept() {
+        let d = std::env::temp_dir().join(format!("stipple-test-config-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.toml");
+        assert!(Config::open(&p).1.is_none(), "no file: the first start");
+        let mut old = Config::default();
+        old.app.low_battery = 33;
+        std::fs::write(&p, toml::to_string_pretty(&old).unwrap()).unwrap();
+        let (c, why) = Config::open(&p);
+        assert!(c.app.low_battery == 33 && why.is_none() && p.exists());
+
+        // a value of the wrong type, a slip of the pen, and a file that isn't UTF-8
+        let broken = [&b"[app]\nlow_battery = \"15\"\n"[..], b"[app\n", b"[app]\naccent = \"\xE9\"\n"];
+        for b in broken {
+            std::fs::write(&p, b).unwrap();
+            let (c, why) = Config::open(&p);
+            assert!(c.profiles.len() == 1 && why.is_some_and(|w| w.contains("config-unreadable-")), "it says where the file is");
+            std::fs::write(&p, "").unwrap(); // the next save
+        }
+        let files: Vec<Vec<u8>> = std::fs::read_dir(&d).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect();
+        assert!(broken.iter().all(|b| files.iter().any(|f| f == b)), "all three are still there");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

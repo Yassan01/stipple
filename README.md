@@ -67,7 +67,7 @@ profiles start from *Default* and only store what differs. Link apps
 (`cs2.exe`) to a profile and it switches when that app comes to the front, then
 switches back when you leave. **Ctrl + Alt + Shift + 1…9** switches by hand.
 
-Settings and profiles are plain TOML in `%APPDATA%\Stipple\config.toml`.
+Settings and profiles are plain TOML in `%APPDATA%\Stipple\config.toml`. If Stipple can't read that file (a slip while editing it by hand), it says so, keeps it as `config-unreadable-1.toml` next to it and starts with the defaults.
 
 ## Updates ("drivers")
 

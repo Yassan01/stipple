@@ -381,6 +381,8 @@ struct UiState {
     notified: String,
     /// a maker's firmware updater being fetched or run: (device VID:PID, status)
     fw_job: Option<(String, String)>,
+    /// the device (key) whose Update button was clicked once and now asks to confirm
+    dfu_confirm: Option<String>,
     ghub: bool,
     ghub_dismissed: bool,
     ghub_import: String,
@@ -470,8 +472,8 @@ struct App {
     audio_page: Cell<Option<Flow>>,
     /// Logitech package check per device and firmware (reads files, so once)
     dfu_checked: RefCell<HashMap<String, Rc<crate::dfu::Plan>>>,
-    /// the Update button was clicked once and now asks to confirm
-    dfu_confirm: Cell<bool>,
+    /// writes a Logitech firmware package to a device; Stipple must not end before it
+    dfu_thread: RefCell<Option<std::thread::JoinHandle<()>>>,
     /// a Logitech firmware package is downloading
     dfu_fetching: Cell<bool>,
 }
@@ -731,7 +733,7 @@ pub fn run(hidden: bool, view: Option<String>) {
     if slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select().is_err() {
         return;
     }
-    let mut cfg = Config::load();
+    let (mut cfg, unreadable) = Config::open(&crate::config::dir().join("config.toml"));
     cfg.app.autostart = winsys::autostart_get();
     // First start after G HUB: bring its settings over, once.
     let imported = if !cfg.app.ghub_imported && crate::ghub::available() {
@@ -756,28 +758,7 @@ pub fn run(hidden: bool, view: Option<String>) {
         }
         let _ = slint::invoke_from_event_loop(move || with_app(|a| a.tray_event(e)));
     });
-    let app = Rc::new(App {
-        cfg,
-        reg,
-        mgr,
-        ui: RefCell::new(None),
-        st: RefCell::new(UiState { editing: -1, manual_profile: manual, view: view.clone(), ..Default::default() }),
-        m: Models::default(),
-        lists: Lists::default(),
-        save_timer: Timer::default(),
-        toast_timer: Timer::default(),
-        send_timer: Timer::default(),
-        slow_timer: Timer::default(),
-        audio_timer: Timer::default(),
-        test_timer: Timer::default(),
-        test_page: RefCell::new(None),
-        audio: RefCell::new(HashMap::new()),
-        audio_seen: Cell::new(None),
-        audio_page: Cell::new(None),
-        dfu_checked: Default::default(),
-        dfu_fetching: Cell::new(false),
-        dfu_confirm: Cell::new(false),
-    });
+    let app = App::new(cfg, reg, mgr, UiState { editing: -1, manual_profile: manual, view: view.clone(), ..Default::default() });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     if let Some(t) = tab {
         app.st.borrow_mut().tabs.insert(view, t);
@@ -789,6 +770,9 @@ pub fn run(hidden: bool, view: Option<String>) {
     app.check_ghub();
     if app.st.borrow().ghub {
         tray::update(|s| s.balloon = Some(("G HUB is running".into(), "Quit G HUB so it doesn't fight Stipple over your devices.".into())));
+    }
+    if let Some(text) = unreadable {
+        app.balloon("Your settings could not be read", &text, Some("settings"));
     }
     // once a minute: G HUB check, daily update check
     app.slow_timer.start(TimerMode::Repeated, Duration::from_secs(60), || {
@@ -808,6 +792,31 @@ pub fn run(hidden: bool, view: Option<String>) {
 }
 
 impl App {
+    fn new(cfg: Arc<Mutex<Config>>, reg: Arc<Registry>, mgr: Sender<Msg>, st: UiState) -> Rc<App> {
+        Rc::new(App {
+            cfg,
+            reg,
+            mgr,
+            ui: RefCell::new(None),
+            st: RefCell::new(st),
+            m: Models::default(),
+            lists: Lists::default(),
+            save_timer: Timer::default(),
+            toast_timer: Timer::default(),
+            send_timer: Timer::default(),
+            slow_timer: Timer::default(),
+            audio_timer: Timer::default(),
+            test_timer: Timer::default(),
+            test_page: RefCell::new(None),
+            audio: RefCell::new(HashMap::new()),
+            audio_seen: Cell::new(None),
+            audio_page: Cell::new(None),
+            dfu_checked: Default::default(),
+            dfu_fetching: Cell::new(false),
+            dfu_thread: Default::default(),
+        })
+    }
+
     // ---------- window lifetime ----------
 
     fn ui(&self) -> Option<MainWindow> {
@@ -856,6 +865,7 @@ impl App {
                 let ui = a.ui.borrow_mut().take();
                 drop(ui);
                 a.st.borrow_mut().editing = -1;
+                a.st.borrow_mut().dfu_confirm = None;
                 a.audio_timer.stop();
                 a.test_timer.stop();
                 a.audio.borrow_mut().clear();
@@ -865,6 +875,10 @@ impl App {
     }
 
     fn quit(&self) {
+        if self.dfu_thread.borrow().as_ref().is_some_and(|t| !t.is_finished()) {
+            self.balloon("A firmware update is running", "Keep the cable plugged in. You can quit Stipple once the update is done.", None);
+            return;
+        }
         if let Ok(c) = self.cfg.lock() {
             c.save();
         }
@@ -1223,6 +1237,7 @@ impl App {
             let mut st = self.st.borrow_mut();
             st.view = id.to_string();
             st.editing = -1;
+            st.dfu_confirm = None;
         }
         if let Some(ui) = self.ui() {
             ui.set_scroll_y(0.0);
@@ -1233,6 +1248,7 @@ impl App {
     fn pick_tab(&self, i: i32) {
         if let Some(d) = self.cur_dev() {
             self.st.borrow_mut().tabs.insert(d.key.clone(), i.max(0) as usize);
+            self.st.borrow_mut().dfu_confirm = None;
             if let Some(ui) = self.ui() {
                 ui.set_scroll_y(0.0);
             }
@@ -2934,16 +2950,17 @@ impl App {
         }
         let plan = self.dfu_plan(&d, &i);
         let Some(p) = plan.package.clone().filter(|_| plan.ready) else { return };
-        if !self.dfu_confirm.replace(true) {
+        let asked = self.st.borrow_mut().dfu_confirm.replace(d.key.clone());
+        if asked.as_ref() != Some(&d.key) {
             self.refresh();
             return;
         }
-        self.dfu_confirm.set(false);
+        self.st.borrow_mut().dfu_confirm = None;
         let (vid, pid, name) = (d.vid, d.pid, d.name.clone());
         self.st.borrow_mut().fw_job = Some((format!("{vid:04X}:{pid:04X}"), "Starting…".into()));
         self.refresh();
         let (reg, mgr) = (self.reg.clone(), self.mgr.clone());
-        std::thread::Builder::new()
+        *self.dfu_thread.borrow_mut() = std::thread::Builder::new()
             .name("dfu".into())
             .spawn(move || {
                 let say = |s: String| {
@@ -3105,7 +3122,7 @@ impl App {
             } else if plan.ready {
                 let v = plan.version.clone().unwrap_or_default();
                 let title = if i.dfu == crate::hidpp::Dfu::Bootloader { "Finish the firmware update".to_string() } else { format!("Firmware {v} from Logitech") };
-                let (sub, button) = if self.dfu_confirm.get() {
+                let (sub, button) = if st.dfu_confirm.as_ref() == Some(&d.key) {
                     (
                         "Keep the USB cable plugged in until Stipple says it's done (about a minute). If the update is interrupted, the device waits in update mode and the update can be run again."
                             .to_string(),
@@ -3378,5 +3395,61 @@ fn klabel(kb: &devices::Keyboard, layer: u8, kc: u16) -> String {
         "Cmd" => "Win".into(),
         "Opt" => "Alt".into(),
         _ => l,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dfu::{Image, Package, Plan, Source};
+    use std::sync::mpsc::{channel, Receiver};
+
+    /// The app without window, tray and real devices.
+    fn app() -> (Rc<App>, Receiver<Msg>) {
+        // quit() saves the settings: should it ever get that far here, then not over real ones
+        std::env::set_var("APPDATA", std::env::temp_dir().join("stipple-test-settings"));
+        let mut cfg = Config::default();
+        cfg.app.check_updates = false;
+        let (mgr, sent) = channel();
+        (App::new(Arc::new(Mutex::new(cfg)), Registry::new(Box::new(|| {})), mgr, UiState::default()), sent)
+    }
+
+    /// Plugs in a device with a firmware package that is ready to be written.
+    /// The image is empty, so `dfu::flash` refuses it before it opens a device.
+    fn plug_in(a: &App, key: &str) {
+        let d = DevState { key: key.into(), fwinfo: Some(Default::default()), ..Default::default() };
+        let image = Image { entity: 0, magic: String::new(), blocks: vec![], packets: 1, reset_inside: None };
+        let package = Package { source: Source::File("".into()), version: "2".into(), ids: vec![], usb_only: true, file: String::new(), size: 0, sha256: String::new(), image, data: vec![] };
+        let plan = Plan { summary: String::new(), lines: vec![], newer: true, version: None, ready: true, reinstall: false, package: Some(package) };
+        a.dfu_checked.borrow_mut().insert(format!("{key}||0000|{:?}", crate::hidpp::Dfu::None), Rc::new(plan));
+        a.reg.put(d);
+    }
+
+    #[test]
+    fn a_firmware_update_needs_two_clicks_on_the_same_device() {
+        let (a, _sent) = app();
+        plug_in(&a, "mouse");
+        plug_in(&a, "headset");
+        let writing = || a.st.borrow().fw_job.is_some();
+        a.nav("mouse");
+        a.dfu_flash();
+        a.nav("headset");
+        a.dfu_flash();
+        assert!(!writing(), "one click on the headset must not write to it");
+        a.nav("mouse");
+        a.dfu_flash();
+        assert!(!writing(), "the click before going away must not count any more");
+        a.dfu_flash();
+        assert!(writing());
+    }
+
+    #[test]
+    fn quit_does_not_stop_a_firmware_update() {
+        let (a, sent) = app();
+        plug_in(&a, "mouse");
+        a.dfu_flash();
+        a.dfu_flash();
+        a.quit();
+        assert!(!sent.try_iter().any(|m| matches!(m, Msg::Quit(_))));
     }
 }
